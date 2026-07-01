@@ -250,16 +250,20 @@ def test_lite_posts_attestation(haf_node):
         broadcast(LA, unsigned_tx(LA, [register_account_op(name, authority([owner.public_key]),
                                                            authority([post.public_key]))], exp))
 
-    # comment content is identical for the marked comments except permlink/attester.
-    PARENT_A, PARENT_P, TITLE, BODY, TAGS = "", "test", "t", "b", ["test"]
+    # The bridged comments are REPLIES to a base post (parent_author/permlink below):
+    # Hive limits ROOT posts to one per 5 min per author (HIVE_MIN_ROOT_COMMENT_INTERVAL),
+    # whereas replies only need HIVE_MIN_REPLY_INTERVAL (3s) apart. One root base post by
+    # initminer is fine; the gate then replies to it several times, spaced past 3s.
+    PARENT_A, PARENT_P, TITLE, BODY, TAGS = "initminer", "base", "t", "b", ["test"]
+    wallet.api.post_comment("initminer", "base", "", "test", "base", "body", "{}")
 
     def marked_meta(attester: str) -> str:
         return json.dumps({"lite_bridge": {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
 
     def post_comment(author: str, permlink: str, meta: str):
-        # via cli_wallet (C++) rather than a Python CommentOperation, so root posts
-        # (parent_author="") don't trip the strict Python account-name schema validator.
+        # cli_wallet (C++) path, so parent_author/etc. don't hit the strict Python schema.
         wallet.api.post_comment(author, permlink, PARENT_A, PARENT_P, TITLE, BODY, meta)
+        init_node.wait_number_of_blocks(2)   # clear the per-author 3s reply interval
 
     post_comment("gate1", "p-happy", marked_meta("alice"))    # -> alice attests OK
     post_comment("gate1", "p-jump", marked_meta("alice"))     # -> bob attests (mismatch)
