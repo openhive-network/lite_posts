@@ -323,3 +323,50 @@ def test_lite_posts_attestation(haf_node):
     c = receipt_counts(session, h2)
     assert c.get("applied", 0) == 2, c
     assert c.get("rejected", 0) == 5, c   # jump, hash, double#2, nomark, unreg
+
+    # ===================================================================== #
+    # Phase 4: the hivemind lite-aware wrapper (S3b) over the REAL attested row
+    # (gate1/p-happy -> did:lite:alice), with a STUBBED hivemind endpoint so we don't
+    # need a synced hivemind in this harness. Asserts compat down-render + native rewrite.
+    # ===================================================================== #
+    raw = {
+        # the attested lite comment (a reply), plus a normal L1 reply to it
+        "gate1/p-happy": {"author": "gate1", "permlink": "p-happy", "body": "orig body",
+                          "url": "/test/@gate1/p-happy", "author_reputation": 50, "depth": 1,
+                          "parent_author": "initminer", "parent_permlink": "base",
+                          "replies": ["realuser/re-1"]},
+        "realuser/re-1": {"author": "realuser", "permlink": "re-1", "body": "nice",
+                          "url": "/test/@realuser/re-1", "author_reputation": 40, "depth": 2,
+                          "parent_author": "gate1", "parent_permlink": "p-happy", "replies": []},
+    }
+    # stub hivemind_endpoints.bridge_api_get_discussion to return the canned thread
+    subprocess.run(["psql", haf_node.database_url, "-v", "ON_ERROR_STOP=on", "-c",
+                    "CREATE SCHEMA IF NOT EXISTS hivemind_endpoints;"], check=True)
+    subprocess.run(["psql", haf_node.database_url, "-v", "ON_ERROR_STOP=on", "-c",
+                    "CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_discussion(_p jsonb) "
+                    "RETURNS jsonb LANGUAGE sql STABLE AS $f$ SELECT $j$" + json.dumps(raw) + "$j$::jsonb $f$;"],
+                   check=True)
+    subprocess.run([str(REPO_ROOT / "scripts" / "install_hivemind_wrapper.sh"),
+                    f"--postgres-url={haf_node.database_url}"], check=True)
+
+    def wrapper(native: bool) -> dict:
+        # cast to text + json.loads so the result is a dict regardless of the driver's
+        # jsonb handling.
+        res = session.execute(
+            text("SELECT lite_posts.bridge_get_discussion('{}'::jsonb, :n)::text"), {"n": native}
+        ).scalar()
+        return json.loads(res)
+
+    compat, native = wrapper(False), wrapper(True)
+    # compat (default): gate stays the apparent author (links keep working) + header injected
+    assert compat["gate1/p-happy"]["author"] == "gate1"
+    assert "lite account **alice**" in compat["gate1/p-happy"]["body"]
+    assert "orig body" in compat["gate1/p-happy"]["body"]
+    assert compat["realuser/re-1"]["parent_author"] == "gate1"          # child untouched in compat
+    # native (opt-in): rekeyed to the DID, DID author, reputation synthesized, and the
+    # normal child's parent_author rewritten to the DID; non-lite author left alone.
+    assert "did:lite:alice/p-happy" in native and "gate1/p-happy" not in native
+    assert native["did:lite:alice/p-happy"]["author"] == "did:lite:alice"
+    assert native["did:lite:alice/p-happy"]["author_reputation"] == 25
+    assert native["realuser/re-1"]["parent_author"] == "did:lite:alice"
+    assert native["realuser/re-1"]["author"] == "realuser"

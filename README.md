@@ -63,12 +63,28 @@ CALL lite_posts.main('lite_posts');
 
 ## hivemind integration
 
-hivemind's lite-aware wrapper `LEFT JOIN`s `lite_posts.attested_posts` on
-`(l1_author, permlink)` at **serving time** and rewrites the rendered comment (compat:
-inject an attribution header keeping the gate as apparent author; native: substitute the
-`did:lite:<name>` author). See
-`docs/investigations/2026-06-25-lite-accounts-hivemind-integration.md` and
-`2026-06-29-lite-account-posts-app-m2-spec.md` in the haf repo.
+`db/hivemind_wrapper.sql` provides `lite_posts.bridge_get_discussion(_params, _native)` — a
+**serving-time wrapper** over hivemind's own `hivemind_endpoints.bridge_api_get_discussion`
+that reads `lite_posts.attested_posts` and rewrites the returned JSONB. It makes **zero
+edits to hivemind's functions** (S3b); install it after both hivemind and lite_posts:
+
+```bash
+./scripts/install_hivemind_wrapper.sh --postgres-url="postgresql://haf_admin@haf:5432/haf_block_log" \
+    --hivemind-role=hivemind_user \      # GRANT EXECUTE (for PostgREST)
+    --render-base=https://hive.blog      # optional: "view properly" link base (overridable per node)
+```
+
+Two modes:
+- **compat (default, `_native=false`)** — apparent author stays the gate L1 account (links,
+  routes and account lookups keep working); a short attribution header is injected into the
+  body. Complete, coherent threads; lite-unaware clients are unaffected.
+- **native (opt-in, `_native=true`)** — the attested author (and any attested parent / reply
+  reference / result-map key) becomes `did:lite:<name>`, with a neutral default
+  `author_reputation`. Same response shape otherwise; the caller must understand DIDs.
+
+To reach it from clients, expose the `lite_posts` schema to PostgREST (or route to it from
+hivemind's dispatcher). Design: `docs/investigations/2026-06-25-lite-accounts-hivemind-integration.md`
+and `2026-06-29-lite-account-posts-app-m2-spec.md` (haf repo).
 
 ## Testing
 
