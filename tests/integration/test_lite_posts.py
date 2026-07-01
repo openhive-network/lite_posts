@@ -13,10 +13,10 @@ Exercises the whole flow end to end against a testnet HAF with all three apps in
      comment, and records the attestation. The attested_posts view is what hivemind reads.
 
 Scenarios (all comments posted by the registered gate unless noted):
-  happy         : liteA attests its marked comment with the right hash -> attested_posts row.
-  attester-jump : liteB attests a comment whose marker names liteA           -> rejected.
-  content-hash  : liteA attests with a wrong content_hash                    -> rejected.
-  double        : liteA attests its comment twice           -> first applied, second rejected.
+  happy         : alice attests its marked comment with the right hash -> attested_posts row.
+  attester-jump : bob attests a comment whose marker names alice           -> rejected.
+  content-hash  : alice attests with a wrong content_hash                    -> rejected.
+  double        : alice attests its comment twice           -> first applied, second rejected.
   non-disavowed : attest a comment with NO marker                           -> rejected.
   unreg-gate    : attest a marked comment from an UNregistered account      -> rejected
                   (never indexed -> the registry filter working).
@@ -35,7 +35,6 @@ import tempfile
 from pathlib import Path
 
 import test_tools as tt
-from schemas.operations.comment_operation import CommentOperation
 from schemas.operations.custom_json_operation import CustomJsonOperation
 from sqlalchemy.sql import text
 
@@ -210,9 +209,9 @@ def test_lite_posts_attestation(haf_node):
     wallet.api.import_key(gate_post.private_key)   # gate posts comments + signs register_gate
 
     # --- lite-account keys ---
-    liteA_owner, liteA_post = tt.Account("liteA", secret="o"), tt.Account("liteA", secret="p")
-    liteB_owner, liteB_post = tt.Account("liteB", secret="o"), tt.Account("liteB", secret="p")
-    for a in (liteA_post, liteB_post):
+    alice_owner, alice_post = tt.Account("alice", secret="o"), tt.Account("alice", secret="p")
+    bob_owner, bob_post = tt.Account("bob", secret="o"), tt.Account("bob", secret="p")
+    for a in (alice_post, bob_post):
         wallet.api.import_key(a.private_key)
 
     def broadcast(app_id: str, tx: dict):
@@ -243,7 +242,7 @@ def test_lite_posts_attestation(haf_node):
     # Phase 2: register lite accounts, post comments, index them.
     # ===================================================================== #
     exp = future_iso(init_node)
-    for name, owner, post in (("liteA", liteA_owner, liteA_post), ("liteB", liteB_owner, liteB_post)):
+    for name, owner, post in (("alice", alice_owner, alice_post), ("bob", bob_owner, bob_post)):
         broadcast(LA, unsigned_tx(LA, [register_account_op(name, authority([owner.public_key]),
                                                            authority([post.public_key]))], exp))
 
@@ -254,19 +253,18 @@ def test_lite_posts_attestation(haf_node):
         return json.dumps({"lite_bridge": {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
 
     def post_comment(author: str, permlink: str, meta: str):
-        op = CommentOperation(parent_author=PARENT_A, parent_permlink=PARENT_P,
-                              author=author, permlink=permlink, title=TITLE, body=BODY,
-                              json_metadata=meta)
-        wallet.send([op], broadcast=True, blocking=True)
+        # via cli_wallet (C++) rather than a Python CommentOperation, so root posts
+        # (parent_author="") don't trip the strict Python account-name schema validator.
+        wallet.api.post_comment(author, permlink, PARENT_A, PARENT_P, TITLE, BODY, meta)
 
-    post_comment("gate1", "p-happy", marked_meta("liteA"))    # -> liteA attests OK
-    post_comment("gate1", "p-jump", marked_meta("liteA"))     # -> liteB attests (mismatch)
-    post_comment("gate1", "p-hash", marked_meta("liteA"))     # -> liteA attests wrong hash
-    post_comment("gate1", "p-double", marked_meta("liteA"))   # -> liteA attests twice
+    post_comment("gate1", "p-happy", marked_meta("alice"))    # -> alice attests OK
+    post_comment("gate1", "p-jump", marked_meta("alice"))     # -> bob attests (mismatch)
+    post_comment("gate1", "p-hash", marked_meta("alice"))     # -> alice attests wrong hash
+    post_comment("gate1", "p-double", marked_meta("alice"))   # -> alice attests twice
     post_comment("gate1", "p-nomark", json.dumps({"tags": TAGS}))  # no lite_bridge -> not indexed
     # a marked comment from an UNregistered account (gate2) -> not indexed (registry filter)
     wallet.api.import_key(gate2_post.private_key)
-    post_comment("gate2", "p-unreg", marked_meta("liteA"))
+    post_comment("gate2", "p-unreg", marked_meta("alice"))
 
     init_node.wait_number_of_blocks(3)
     h2 = init_node.get_last_block_number()
@@ -291,15 +289,15 @@ def test_lite_posts_attestation(haf_node):
         broadcast(LP, signed_tx(session, sign, LP, [attest_op(author, l1_author, permlink, ch_hex)],
                                 exp, [key], nonce=nonce))
 
-    attest("liteA", "gate1", "p-happy", ch, liteA_post.public_key)              # applied
-    attest("liteB", "gate1", "p-jump", ch, liteB_post.public_key)              # rejected: attester mismatch
-    attest("liteA", "gate1", "p-hash", "00" * 32, liteA_post.public_key)       # rejected: content_hash mismatch
-    attest("liteA", "gate1", "p-double", ch, liteA_post.public_key)             # applied
+    attest("alice", "gate1", "p-happy", ch, alice_post.public_key)              # applied
+    attest("bob", "gate1", "p-jump", ch, bob_post.public_key)              # rejected: attester mismatch
+    attest("alice", "gate1", "p-hash", "00" * 32, alice_post.public_key)       # rejected: content_hash mismatch
+    attest("alice", "gate1", "p-double", ch, alice_post.public_key)             # applied
     # second attest of p-double: a nonce makes it a DISTINCT L2 tx (passes framework dedup)
     # so it reaches -- and is rejected by -- the "already attested" guard, not dedup.
-    attest("liteA", "gate1", "p-double", ch, liteA_post.public_key, nonce="retry")  # rejected: already attested
-    attest("liteA", "gate1", "p-nomark", ch, liteA_post.public_key)            # rejected: not a bridge comment
-    attest("liteA", "gate2", "p-unreg", ch, liteA_post.public_key)             # rejected: gate2 not indexed
+    attest("alice", "gate1", "p-double", ch, alice_post.public_key, nonce="retry")  # rejected: already attested
+    attest("alice", "gate1", "p-nomark", ch, alice_post.public_key)            # rejected: not a bridge comment
+    attest("alice", "gate2", "p-unreg", ch, alice_post.public_key)             # rejected: gate2 not indexed
 
     init_node.wait_number_of_blocks(3)
     h3 = init_node.get_last_block_number()
@@ -307,8 +305,8 @@ def test_lite_posts_attestation(haf_node):
     drive_to_head(haf_node, h3)
 
     # --- the happy path is attested, under the DID; the double is attested once ---
-    assert attested_did(session, "gate1", "p-happy") == "did:lite:liteA"
-    assert attested_did(session, "gate1", "p-double") == "did:lite:liteA"
+    assert attested_did(session, "gate1", "p-happy") == "did:lite:alice"
+    assert attested_did(session, "gate1", "p-double") == "did:lite:alice"
     # --- everything else stayed unattested ---
     assert attested_did(session, "gate1", "p-jump") is None      # attester mismatch
     assert attested_did(session, "gate1", "p-hash") is None      # content mismatch
