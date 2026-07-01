@@ -206,6 +206,10 @@ def test_lite_posts_attestation(haf_node):
     wallet.api.create_account_with_keys("initminer", "gate2", "{}",
                                         gate_owner.public_key, gate_owner.public_key,
                                         gate2_post.public_key, gate_owner.public_key)
+    # freshly created accounts have 0 RC; the gates must author comment_operations, so
+    # power them up (vesting -> RC available immediately; only governance voting is delayed).
+    for g in ("gate1", "gate2"):
+        wallet.api.transfer_to_vesting("initminer", g, tt.Asset.Test(100))
     wallet.api.import_key(gate_post.private_key)   # gate posts comments + signs register_gate
 
     # --- lite-account keys ---
