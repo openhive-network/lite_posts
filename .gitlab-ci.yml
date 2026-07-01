@@ -1,0 +1,130 @@
+stages:
+- lint
+- test
+
+variables:
+  DOCKER_BUILDER_TAG: "latest"
+  DOCKER_DIND_TAG: "latest"
+  IMAGE_REMOVER_TAG: "latest"
+  GIT_STRATEGY: fetch
+  GIT_DEPTH: 0
+  GIT_CLONE_PATH: $CI_BUILDS_DIR/fetch/$CI_RUNNER_SHORT_TOKEN/$CI_CONCURRENT_ID/$CI_PROJECT_PATH
+  # Testnet HAF image carrying the l2_framework crypto C functions
+  # (hive.l2_transaction_digest / l2_pubkey_to_bytea). Until those land in HAF develop,
+  # set this to a testnet image built from the efrias/l2-framework HAF branch and
+  # HAF_COMMIT to the matching HAF revision (a clone provides the test-tools harness
+  # under tests/integration/haf-local-tools). Once the C funcs are in develop, point
+  # HAF_TESTNET_IMAGE at the stock develop testnet image.
+  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:ac98fd14"
+  #HAF_COMMIT: "develop"
+  HAF_COMMIT: "efrias/l2-framework"
+  # lite_posts is a CONSUMER of BOTH the l2_framework AND the lite_account app: both are
+  # installed first (schemas `l2` and `lite_account`). Clone them for the e2e test; point
+  # these at the repos + refs that contain their db/ install scripts.
+  L2_FRAMEWORK_PROJECT: "efrias/l2_framework"
+  L2_FRAMEWORK_COMMIT: "master"
+  LITE_ACCOUNT_PROJECT: "efrias/lite_account"
+  LITE_ACCOUNT_COMMIT: "master"
+
+include:
+- template: Workflows/Branch-Pipelines.gitlab-ci.yml
+- project: 'hive/common-ci-configuration'
+  ref: develop
+  file:
+  - '/templates/docker_image_jobs.gitlab-ci.yml'
+
+default:
+  hooks:
+    pre_get_sources_script:
+    - |
+      (
+      cd "${CI_PROJECT_DIR:-/builds}" 2>/dev/null || exit 0
+      if [ -d ".git" ]; then
+        find .git -name "*.lock" -delete 2>/dev/null || true
+        if ! git rev-parse HEAD >/dev/null 2>&1; then
+          rm -rf .git
+        fi
+      fi
+      )
+
+.lint_job:
+  extends: .job-defaults
+  stage: lint
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  artifacts:
+    name: lint-results
+    when: always
+  tags:
+  - public-runner-docker
+
+lint_bash_scripts:
+  extends: .lint_job
+  image: koalaman/shellcheck-alpine:latest
+  script:
+  - find . -name .git -type d -prune -o -type f -name
+    \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
+  artifacts:
+    paths:
+    - shellcheck-checkstyle-result.xml
+
+lint_sql_scripts:
+  extends: .lint_job
+  image:
+    name: sqlfluff/sqlfluff:2.1.4
+    entrypoint: [""]
+  script:
+  - sqlfluff lint --format yaml --write-output sql-lint.yaml --dialect postgres ||
+    true
+  - |
+    if [ -f sql-lint.yaml ]; then
+      cat sql-lint.yaml
+    fi
+  artifacts:
+    paths:
+    - sql-lint.yaml
+
+# Lite-posts testnet integration test (scripts/run_e2e_test.sh) under the test-tools
+# harness against a testnet HAF: install the framework + lite_account + lite_posts, have
+# a gate self-register, post marked/unmarked comments, register lite accounts, attest,
+# drive all three loops, and assert the bridge_posts index + attested_posts view +
+# receipts -- exercising disavowal-gated attestation end to end.
+#
+# Skipped unless HAF_TESTNET_IMAGE is set (needs a testnet HAF image carrying the l2
+# crypto C functions). HAF_COMMIT selects the HAF checkout cloned for the harness;
+# L2_FRAMEWORK_* and LITE_ACCOUNT_* select the two dependency apps installed first.
+test_e2e:
+  extends: .docker_image_builder_job_template
+  stage: test
+  needs: []
+  rules:
+  - if: '$HAF_TESTNET_IMAGE == ""'
+    when: never
+  - when: on_success
+  before_script:
+  - !reference [.docker_image_builder_job_template, before_script]
+  - |
+    docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+  script:
+  # Clone HAF (only for the test-tools harness -- hived comes from HAF_TESTNET_IMAGE), the
+  # l2_framework, and lite_account (both installed first). All clones use this job's token,
+  # so hive/haf, efrias/l2_framework and efrias/lite_account must each allow this project's
+  # CI job token (add lite_posts to their CI job-token allowlists if private).
+  - git clone --depth 1 --branch "$HAF_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/hive/haf.git" haf_src
+  - git clone --depth 1 --branch "$L2_FRAMEWORK_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${L2_FRAMEWORK_PROJECT}.git" l2_framework_src
+  - git clone --depth 1 --branch "$LITE_ACCOUNT_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${LITE_ACCOUNT_PROJECT}.git" lite_account_src
+  - HAF_SRC_DIR="$CI_PROJECT_DIR/haf_src"
+      L2_FRAMEWORK_DIR="$CI_PROJECT_DIR/l2_framework_src"
+      LITE_ACCOUNT_DIR="$CI_PROJECT_DIR/lite_account_src"
+      "$CI_PROJECT_DIR/scripts/run_e2e_test.sh"
+  artifacts:
+    when: always
+    reports:
+      junit: lite_posts_e2e_report.xml
+    paths:
+    - lite_posts_e2e_report.xml
+  tags:
+  - public-runner-docker

@@ -1,0 +1,319 @@
+"""Testnet integration test for the lite_posts app (M2 — bridged-comment attestation).
+
+Exercises the whole flow end to end against a testnet HAF with all three apps installed
+(l2_framework `l2`, lite_account, lite_posts):
+
+  1. a GATE (an L1 account) self-registers via `register_gate`, authorized by its OWN L1
+     posting key (did:hive fast path) -- a wrong signer must fail.
+  2. the gate posts real comment_operations, some carrying the disavowal marker
+     {"lite_bridge":{"attester":"<lite-name>", "alg":"lite-comment-v1"}} in json_metadata.
+     lite_posts indexes ONLY marked comments authored by REGISTERED gates.
+  3. a lite account claims a marked comment via `attest_post`, signed by its posting key;
+     the app checks the named attester + a content_hash recomputed from the on-chain
+     comment, and records the attestation. The attested_posts view is what hivemind reads.
+
+Scenarios (all comments posted by the registered gate unless noted):
+  happy         : liteA attests its marked comment with the right hash -> attested_posts row.
+  attester-jump : liteB attests a comment whose marker names liteA           -> rejected.
+  content-hash  : liteA attests with a wrong content_hash                    -> rejected.
+  double        : liteA attests its comment twice           -> first applied, second rejected.
+  non-disavowed : attest a comment with NO marker                           -> rejected.
+  unreg-gate    : attest a marked comment from an UNregistered account      -> rejected
+                  (never indexed -> the registry filter working).
+  self-auth     : register_gate for another account, wrong signer          -> auth_failed.
+
+register_account (a lite_account op) needs no L2 signature; register_gate/attest_post
+(lite_posts ops) are signed over the framework digest (hive.l2_transaction_digest), so
+signer and verifier agree on chain_id by construction.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import test_tools as tt
+from schemas.operations.comment_operation import CommentOperation
+from schemas.operations.custom_json_operation import CustomJsonOperation
+from sqlalchemy.sql import text
+
+from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
+from haf_local_tools.system.haf import connect_nodes
+
+# This repo (lite_posts) and its two dependency checkouts. Env vars because run_e2e_test.sh
+# copies this test out of the repo into the HAF tree, so __file__ no longer points here.
+REPO_ROOT = Path(os.getenv("LITE_POSTS_DIR", Path(__file__).resolve().parents[2]))
+L2_FRAMEWORK_DIR = Path(os.getenv("L2_FRAMEWORK_DIR", REPO_ROOT.parent / "l2_framework"))
+LITE_ACCOUNT_DIR = Path(os.getenv("LITE_ACCOUNT_DIR", REPO_ROOT.parent / "lite_account"))
+LP = "lite_posts"       # this app's schema / context / custom_json id / in-body `app`
+LA = "lite_account"
+
+
+# --------------------------------------------------------------------------- #
+# install / drive
+# --------------------------------------------------------------------------- #
+def install_apps(haf_node) -> None:
+    """Install l2_framework (schema `l2`), then lite_account, then lite_posts."""
+    url = haf_node.database_url
+    for d in (L2_FRAMEWORK_DIR, LITE_ACCOUNT_DIR, REPO_ROOT):
+        subprocess.run([str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
+
+
+def _run_loop(url: str, schema: str, head: int) -> None:
+    with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False) as f:
+        f.write(f"SET search_path TO {schema}, hive, hafd, public;\n")
+        f.write(f"CALL main('{schema}'::hive.context_name, {head});\n")
+        path = f.name
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-f", path], check=True)
+
+
+def drive_to_head(haf_node, head: int) -> None:
+    # dependency order: framework (L1 authority) -> lite_account (lite authority) ->
+    # lite_posts (indexes gate comments + processes attestations).
+    _run_loop(haf_node.database_url, "l2", head)
+    _run_loop(haf_node.database_url, LA, head)
+    _run_loop(haf_node.database_url, LP, head)
+
+
+# --------------------------------------------------------------------------- #
+# L2 tx / op builders
+# --------------------------------------------------------------------------- #
+def signed_fields(app: str, operations: list, expiration: str, nonce: str | None = None) -> dict:
+    sf = {"app": app, "version": 1, "operations": operations, "expiration": expiration}
+    if nonce is not None:
+        sf["nonce"] = nonce
+    return sf
+
+
+def signer(wallet):
+    from test_tools.__private.user_handles.get_implementation import get_implementation
+    from test_tools.__private.wallet.wallet import Wallet
+    bk = get_implementation(wallet, Wallet).beekeeper_wallet
+    return lambda digest_hex, public_key: bk.sign_digest(sig_digest=digest_hex, key=public_key)
+
+
+def digest_hex(session, sf: dict) -> str:
+    return session.execute(
+        text("SELECT encode(hive.l2_transaction_digest(CAST(:sf AS jsonb), NULL), 'hex')"),
+        {"sf": json.dumps(sf)},
+    ).scalar()
+
+
+def signed_tx(session, sign, app: str, operations: list, expiration: str, keys: list[str],
+              nonce: str | None = None) -> dict:
+    sf = signed_fields(app, operations, expiration, nonce)
+    return {**sf, "signatures": [sign(digest_hex(session, sf), pk) for pk in keys]}
+
+
+def unsigned_tx(app: str, operations: list, expiration: str) -> dict:
+    return {**signed_fields(app, operations, expiration), "signatures": []}
+
+
+def key_member(stm: str, weight: int = 1) -> dict:
+    return {"member": {"type": "secp256k1", "value": stm}, "weight": weight}
+
+
+def authority(keys: list[str], threshold: int = 1) -> dict:
+    return {"weight_threshold": threshold, "key_auths": [key_member(k) for k in keys], "account_auths": []}
+
+
+def register_account_op(name: str, owner: dict, posting: dict) -> dict:
+    return {"method": "register_account", "args": {"name": name, "owner": owner, "posting": posting}}
+
+
+def register_gate_op(account: str) -> dict:
+    return {"method": "register_gate", "args": {"account": account}}
+
+
+def attest_op(author: str, l1_author: str, permlink: str, content_hash_hex: str) -> dict:
+    return {"method": "attest_post",
+            "args": {"author": author, "l1_author": l1_author, "permlink": permlink,
+                     "content_hash": content_hash_hex, "content_alg": "lite-comment-v1"}}
+
+
+def content_hash(session, parent_author: str, parent_permlink: str, title: str, body: str,
+                 tags: list[str]) -> str:
+    """The value the wallet signs and the app recomputes: hex of
+    hive.l2_transaction_digest({parent_author,parent_permlink,title,body,tags}, NULL)."""
+    content = {"parent_author": parent_author, "parent_permlink": parent_permlink,
+               "title": title, "body": body, "tags": tags}
+    return session.execute(
+        text("SELECT encode(hive.l2_transaction_digest(CAST(:c AS jsonb), NULL), 'hex')"),
+        {"c": json.dumps(content)},
+    ).scalar()
+
+
+def future_iso(node, minutes: int = 30) -> str:
+    head_time = tt.Time.parse(node.api.database.get_dynamic_global_properties().time)
+    return tt.Time.serialize(head_time + tt.Time.minutes(minutes),
+                             format_=tt.TimeFormats.DEFAULT_FORMAT_WITH_MILLIS)[:19]
+
+
+# --------------------------------------------------------------------------- #
+# queries
+# --------------------------------------------------------------------------- #
+def gate_registered(session, account: str) -> bool:
+    return session.execute(
+        text("SELECT 1 FROM lite_posts.bridge_gates WHERE account_name = :a"), {"a": account}
+    ).scalar() is not None
+
+
+def bridge_indexed(session, l1_author: str, permlink: str) -> bool:
+    return session.execute(
+        text("SELECT 1 FROM lite_posts.bridge_posts WHERE l1_author=:a AND permlink=:p"),
+        {"a": l1_author, "p": permlink},
+    ).scalar() is not None
+
+
+def attested_did(session, l1_author: str, permlink: str):
+    return session.execute(
+        text("SELECT lite_author_did FROM lite_posts.attested_posts WHERE l1_author=:a AND permlink=:p"),
+        {"a": l1_author, "p": permlink},
+    ).scalar()
+
+
+def receipt_counts(session, after_block: int) -> dict:
+    rows = session.execute(text(
+        "SELECT status, count(*) FROM lite_posts.l2_receipts WHERE block_num > :b GROUP BY status"),
+        {"b": after_block}).fetchall()
+    return {status: n for status, n in rows}
+
+
+# --------------------------------------------------------------------------- #
+# test
+# --------------------------------------------------------------------------- #
+def test_lite_posts_attestation(haf_node):
+    init_node = tt.InitNode()
+    apply_block_log_type_to_monolithic_workaround(init_node)
+    init_node.run()
+    connect_nodes(init_node, haf_node)
+    haf_node.run(wait_for_live=True)
+    session = haf_node.session
+    install_apps(haf_node)
+
+    wallet = tt.Wallet(attach_to=init_node)
+    sign = signer(wallet)
+    relay = "initminer"   # broadcasts the custom_jsons (pays RC)
+
+    # --- L1 gate accounts (their posting keys must be framework-tracked) ---
+    gate_owner = tt.Account("gate1", secret="owner")
+    gate_post = tt.Account("gate1", secret="posting")
+    gate2_post = tt.Account("gate2", secret="posting")
+    wallet.api.create_account_with_keys("initminer", "gate1", "{}",
+                                        gate_owner.public_key, gate_owner.public_key,
+                                        gate_post.public_key, gate_owner.public_key)
+    wallet.api.create_account_with_keys("initminer", "gate2", "{}",
+                                        gate_owner.public_key, gate_owner.public_key,
+                                        gate2_post.public_key, gate_owner.public_key)
+    wallet.api.import_key(gate_post.private_key)   # gate posts comments + signs register_gate
+
+    # --- lite-account keys ---
+    liteA_owner, liteA_post = tt.Account("liteA", secret="o"), tt.Account("liteA", secret="p")
+    liteB_owner, liteB_post = tt.Account("liteB", secret="o"), tt.Account("liteB", secret="p")
+    for a in (liteA_post, liteB_post):
+        wallet.api.import_key(a.private_key)
+
+    def broadcast(app_id: str, tx: dict):
+        op = CustomJsonOperation(required_auths=[], required_posting_auths=[relay],
+                                 id_=app_id, json_=json.dumps(tx))
+        wallet.send([op], broadcast=True, blocking=True)
+
+    # ===================================================================== #
+    # Phase 1: gate self-registration (must precede any comment so the gate is
+    # in bridge_gates BEFORE its comments are indexed).
+    # ===================================================================== #
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate1")],
+                            future_iso(init_node), [gate_post.public_key]))
+    # wrong signer: gate1's key trying to register gate2 -> auth_failed
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate2")],
+                            future_iso(init_node), [gate_post.public_key]))
+
+    init_node.wait_number_of_blocks(3)
+    h1 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(h1)
+    drive_to_head(haf_node, h1)
+
+    assert gate_registered(session, "gate1")
+    assert not gate_registered(session, "gate2")   # wrong signer
+    assert receipt_counts(session, 0).get("auth_failed", 0) >= 1
+
+    # ===================================================================== #
+    # Phase 2: register lite accounts, post comments, index them.
+    # ===================================================================== #
+    exp = future_iso(init_node)
+    for name, owner, post in (("liteA", liteA_owner, liteA_post), ("liteB", liteB_owner, liteB_post)):
+        broadcast(LA, unsigned_tx(LA, [register_account_op(name, authority([owner.public_key]),
+                                                           authority([post.public_key]))], exp))
+
+    # comment content is identical for the marked comments except permlink/attester.
+    PARENT_A, PARENT_P, TITLE, BODY, TAGS = "", "test", "t", "b", ["test"]
+
+    def marked_meta(attester: str) -> str:
+        return json.dumps({"lite_bridge": {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
+
+    def post_comment(author: str, permlink: str, meta: str):
+        op = CommentOperation(parent_author=PARENT_A, parent_permlink=PARENT_P,
+                              author=author, permlink=permlink, title=TITLE, body=BODY,
+                              json_metadata=meta)
+        wallet.send([op], broadcast=True, blocking=True)
+
+    post_comment("gate1", "p-happy", marked_meta("liteA"))    # -> liteA attests OK
+    post_comment("gate1", "p-jump", marked_meta("liteA"))     # -> liteB attests (mismatch)
+    post_comment("gate1", "p-hash", marked_meta("liteA"))     # -> liteA attests wrong hash
+    post_comment("gate1", "p-double", marked_meta("liteA"))   # -> liteA attests twice
+    post_comment("gate1", "p-nomark", json.dumps({"tags": TAGS}))  # no lite_bridge -> not indexed
+    # a marked comment from an UNregistered account (gate2) -> not indexed (registry filter)
+    wallet.api.import_key(gate2_post.private_key)
+    post_comment("gate2", "p-unreg", marked_meta("liteA"))
+
+    init_node.wait_number_of_blocks(3)
+    h2 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(h2)
+    drive_to_head(haf_node, h2)
+
+    # indexing: marked gate1 comments are indexed; the no-marker and unregistered-gate ones are not.
+    for pl in ("p-happy", "p-jump", "p-hash", "p-double"):
+        assert bridge_indexed(session, "gate1", pl), pl
+    assert not bridge_indexed(session, "gate1", "p-nomark")   # no disavowal marker
+    assert not bridge_indexed(session, "gate2", "p-unreg")    # gate2 not registered
+    # none attested yet
+    assert attested_did(session, "gate1", "p-happy") is None
+
+    # ===================================================================== #
+    # Phase 3: attestations (order within the block matters for p-double).
+    # ===================================================================== #
+    ch = content_hash(session, PARENT_A, PARENT_P, TITLE, BODY, TAGS)
+    exp = future_iso(init_node)
+
+    def attest(author: str, l1_author: str, permlink: str, ch_hex: str, key: str, nonce: str | None = None):
+        broadcast(LP, signed_tx(session, sign, LP, [attest_op(author, l1_author, permlink, ch_hex)],
+                                exp, [key], nonce=nonce))
+
+    attest("liteA", "gate1", "p-happy", ch, liteA_post.public_key)              # applied
+    attest("liteB", "gate1", "p-jump", ch, liteB_post.public_key)              # rejected: attester mismatch
+    attest("liteA", "gate1", "p-hash", "00" * 32, liteA_post.public_key)       # rejected: content_hash mismatch
+    attest("liteA", "gate1", "p-double", ch, liteA_post.public_key)             # applied
+    # second attest of p-double: a nonce makes it a DISTINCT L2 tx (passes framework dedup)
+    # so it reaches -- and is rejected by -- the "already attested" guard, not dedup.
+    attest("liteA", "gate1", "p-double", ch, liteA_post.public_key, nonce="retry")  # rejected: already attested
+    attest("liteA", "gate1", "p-nomark", ch, liteA_post.public_key)            # rejected: not a bridge comment
+    attest("liteA", "gate2", "p-unreg", ch, liteA_post.public_key)             # rejected: gate2 not indexed
+
+    init_node.wait_number_of_blocks(3)
+    h3 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(h3)
+    drive_to_head(haf_node, h3)
+
+    # --- the happy path is attested, under the DID; the double is attested once ---
+    assert attested_did(session, "gate1", "p-happy") == "did:lite:liteA"
+    assert attested_did(session, "gate1", "p-double") == "did:lite:liteA"
+    # --- everything else stayed unattested ---
+    assert attested_did(session, "gate1", "p-jump") is None      # attester mismatch
+    assert attested_did(session, "gate1", "p-hash") is None      # content mismatch
+
+    # receipts for phase 3: 2 applied (p-happy, p-double#1); the rest rejected.
+    c = receipt_counts(session, h2)
+    assert c.get("applied", 0) == 2, c
+    assert c.get("rejected", 0) == 5, c   # jump, hash, double#2, nomark, unreg

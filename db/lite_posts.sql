@@ -1,0 +1,289 @@
+-- lite_posts — a lite-account-aware example app on the l2_framework (issue hive/haf#214).
+--
+-- It attributes "bridged" Hive comments to lite accounts. A bridged comment is a real L1
+-- comment_operation that a "gate" (broadcaster) account posts ON BEHALF of a lite account,
+-- marked as such in its json_metadata; a separate L2 `attest_post` op, signed by the lite
+-- account, claims authorship. The result is a (gate_author, permlink) -> lite-author
+-- mapping that hivemind reads (via the attested_posts view) to render the comment under
+-- the lite identity. See docs/investigations/2026-06-29-lite-account-posts-app-m2-spec.md
+-- in the haf repo for the full design.
+--
+-- This is a CONSUMER of the l2_framework (its own schema/context/loop) AND a consumer of
+-- the lite_account app (it resolves attest_post authority against lite-account authority
+-- via l2.resolve_authority). It depends on BOTH: its loop is gated so it never advances
+-- past `l2` or `lite_account`, guaranteeing that when it processes block N the framework's
+-- L1 authority state and the lite-account registrations for N are already committed.
+--
+-- It is intended as the reference "how to write a lite-account-aware app": custom ops +
+-- consuming another app's authority + building an index from L1 base data + exposing a
+-- read view to a third app (hivemind). It deliberately adds NOTHING to core lite_account
+-- and needs NO new HAF C function (it reuses hive.l2_transaction_digest for content hashing
+-- and the framework's did:hive fast path to authorize gate self-registration).
+--
+-- The schema, the HAF context, the custom_json id, and the in-body `app` field are all
+-- `lite_posts` (the generic driver requires them equal).
+--
+-- Operations:
+--   register_gate { account }                         -- an L1 account self-declares as a
+--       gate so its disavowed comments get indexed. Authorized by (did:hive:account,
+--       posting): the gate's own L1 posting key must sign the L2 tx. Scan/throughput
+--       optimization only -- NOT a security primitive (see the design doc).
+--   attest_post { author, l1_author, permlink, content_hash, content_alg }
+--       -- the lite account `author` claims authorship of the gate's bridged comment at
+--       (l1_author, permlink). Authorized by (did:lite:author, posting).
+--
+-- Disavowal marker (placed by the gate in the comment_operation.json_metadata):
+--   { ..., "lite_bridge": { "attester": "<lite-name>", "alg": "lite-comment-v1" } }
+-- Presence => the comment is bridged/claimable; `attester` names who may claim it. A
+-- comment WITHOUT this marker is an ordinary gate post and cannot be attested.
+--
+-- content_hash = hive.l2_transaction_digest(content, NULL)  -- i.e. sha256(chain_id ||
+--   JCS(content)) -- over the canonical content object
+--     { parent_author, parent_permlink, title, body, tags }
+--   (`alg` = "lite-comment-v1"). The wallet computes the same value and signs it inside
+--   attest_post; we recompute it from the on-chain comment and require a match.
+
+-- ---------------------------------------------------------------------------
+-- Context + tables
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  __schema VARCHAR;
+  __is_forking BOOLEAN;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  __is_forking := COALESCE(current_setting('custom.is_forking', true), 'true')::BOOLEAN;
+
+  IF hive.app_context_exists(__schema) THEN
+    RAISE NOTICE 'Context % already exists; skipping install.', __schema;
+    RETURN;
+  END IF;
+
+  PERFORM hive.app_create_context(
+    _name => __schema, _schema => __schema, _is_forking => __is_forking
+  );
+
+  -- Gate registry: L1 accounts whose disavowed comments we index. This is a
+  -- scan/throughput optimization (limits the comment-indexing pass, §4.0 of the design
+  -- doc) -- NOT required for security: misattribution is blocked by the named attester +
+  -- the attester's signature regardless.
+  CREATE TABLE IF NOT EXISTS bridge_gates (
+    account_name     TEXT NOT NULL,
+    registered_block INT  NOT NULL,
+    CONSTRAINT pk_bridge_gates PRIMARY KEY (account_name)
+  );
+  PERFORM hive.app_register_table(__schema, 'bridge_gates', __schema);
+
+  -- The bridged-comment index AND attestation state in one table: one row per disavowed
+  -- gate comment. The row is created when the comment is indexed (claimable); attested_block
+  -- is set when a valid attest_post claims it. PK (l1_author, permlink) is the forward join
+  -- key hivemind uses AND the "first claim wins" guard.
+  CREATE TABLE IF NOT EXISTS bridge_posts (
+    l1_author      TEXT   NOT NULL,   -- gate account that posted the comment
+    permlink       TEXT   NOT NULL,
+    attester       TEXT   NOT NULL,   -- expected lite name (from lite_bridge.attester)
+    content_hash   BYTEA  NOT NULL,   -- sha256(chain_id || JCS(content)) of the on-chain comment
+    comment_op_id  BIGINT NOT NULL,   -- HAF operation id of the comment_operation
+    comment_block  INT    NOT NULL,
+    attested_block INT,                -- NULL until claimed
+    CONSTRAINT pk_bridge_posts PRIMARY KEY (l1_author, permlink)
+  );
+  PERFORM hive.app_register_table(__schema, 'bridge_posts', __schema);
+
+  -- standardized framework dedup + receipt + multi-part buffer tables
+  PERFORM l2.setup_app_tables(__schema);
+
+  -- index to find our custom_jsons quickly
+  PERFORM hive.create_custom_json_type_index(ARRAY['lite_posts']);
+END
+$$;
+
+-- reverse lookup for the future lite "blog"/profile (post-v1); only attested rows.
+CREATE INDEX IF NOT EXISTS idx_bridge_posts_attester ON bridge_posts (attester) WHERE attested_block IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- The hivemind contract: a stable read view of validly-attested bridged comments.
+-- hivemind (its lite-aware wrapper) LEFT JOINs this on (l1_author, permlink) at SERVING
+-- time. Grant SELECT on it to the role hivemind/PostgREST uses (see install_app.sh /
+-- README); internal columns (content_hash, op ids, claim status) stay private.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE VIEW attested_posts AS
+  SELECT l1_author,
+         permlink,
+         attester                AS lite_author,
+         'did:lite:' || attester AS lite_author_did,
+         attested_block
+  FROM bridge_posts
+  WHERE attested_block IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- Comment-indexing pass: record disavowed comments authored by registered gates.
+-- Pure state accumulation from L1 base data -- it never inspects a sibling op in the same
+-- transaction; attest_post later reads the STATE this builds. Uses the context's own
+-- account_operations_view (fork-aware + account-indexed), filtering by the gate as the
+-- TRANSACTING (signing) account so we get the gate's OWN comments, not replies to it.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION index_bridge_comments(_first_block INT, _last_block INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_posts, hive, hafd, public
+AS $$
+DECLARE
+  __comment_type_id SMALLINT := (SELECT id FROM hafd.operation_types
+                                 WHERE name = 'hive::protocol::comment_operation');
+  __r       RECORD;
+  __md      JSONB;
+  __content JSONB;
+BEGIN
+  FOR __r IN
+    SELECT ao.operation_id, ao.block_num, ov.body_value AS bv
+    FROM bridge_gates g
+    JOIN hafd.accounts a ON a.name = g.account_name
+    JOIN account_operations_view ao
+         ON ao.transacting_account_id = a.id AND ao.op_type_id = __comment_type_id
+    JOIN operations_view ov ON ov.id = ao.operation_id
+    WHERE ao.block_num BETWEEN _first_block AND _last_block
+  LOOP
+    -- comment json_metadata is a free-form STRING on-chain; tolerate non-JSON.
+    __md := NULL;
+    BEGIN
+      __md := NULLIF(__r.bv->>'json_metadata', '')::jsonb;
+    EXCEPTION WHEN others THEN
+      __md := NULL;
+    END;
+    CONTINUE WHEN __md IS NULL OR jsonb_typeof(__md) <> 'object' OR NOT (__md ? 'lite_bridge');
+    CONTINUE WHEN (__md->'lite_bridge'->>'attester') IS NULL;
+
+    __content := jsonb_build_object(
+      'parent_author',   __r.bv->>'parent_author',
+      'parent_permlink', __r.bv->>'parent_permlink',
+      'title',           __r.bv->>'title',
+      'body',            __r.bv->>'body',
+      'tags',            COALESCE(__md->'tags', '[]'::jsonb)
+    );
+
+    INSERT INTO bridge_posts(l1_author, permlink, attester, content_hash, comment_op_id, comment_block)
+    VALUES (__r.bv->>'author',
+            __r.bv->>'permlink',
+            __md->'lite_bridge'->>'attester',
+            hive.l2_transaction_digest(__content, NULL),
+            __r.operation_id,
+            __r.block_num)
+    ON CONFLICT (l1_author, permlink) DO NOTHING;   -- a comment indexes once
+  END LOOP;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
+-- App callbacks — the only business logic the framework needs.
+-- ---------------------------------------------------------------------------
+
+-- Authority each operation requires from the L2 signatures.
+--   register_gate : (did:hive:account, posting) -- the gate's own L1 posting key must
+--                   sign, so an account can only declare ITSELF a gate. Resolved by the
+--                   framework's did:hive fast path; no app resolver involved.
+--   attest_post   : (did:lite:author, posting)  -- the lite account claiming authorship.
+CREATE OR REPLACE FUNCTION l2_op_authority(_op JSONB)
+RETURNS TABLE(account TEXT, role TEXT, alt_group INT)
+LANGUAGE plpgsql
+STABLE
+SET search_path TO lite_posts, l2, hive, hafd, public
+AS $$
+BEGIN
+  IF _op->>'method' = 'register_gate' THEN
+    RETURN QUERY SELECT 'did:hive:' || (_op->'args'->>'account'), 'posting'::TEXT, NULL::INT;
+  ELSIF _op->>'method' = 'attest_post' THEN
+    RETURN QUERY SELECT 'did:lite:' || (_op->'args'->>'author'), 'posting'::TEXT, NULL::INT;
+  ELSE
+    RAISE EXCEPTION 'unknown lite_posts method: %', _op->>'method';
+  END IF;
+END
+$$;
+
+-- Apply one already-authorized operation.
+CREATE OR REPLACE FUNCTION l2_apply(_op JSONB, _block_num INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_posts, hive, hafd, public
+AS $$
+DECLARE
+  __bp          bridge_posts%ROWTYPE;
+  __attest_hash BYTEA;
+BEGIN
+  IF _op->>'method' = 'register_gate' THEN
+    INSERT INTO bridge_gates(account_name, registered_block)
+      VALUES (_op->'args'->>'account', _block_num)
+    ON CONFLICT (account_name) DO NOTHING;   -- re-registration is a harmless no-op
+
+  ELSIF _op->>'method' = 'attest_post' THEN
+    -- look the comment up in OUR index (state) -- never a sibling op, never hivemind.
+    SELECT * INTO __bp FROM bridge_posts
+      WHERE l1_author = _op->'args'->>'l1_author'
+        AND permlink  = _op->'args'->>'permlink';
+
+    IF __bp.l1_author IS NULL THEN
+      RAISE EXCEPTION 'attest_post: no disavowed bridge comment %/%',
+        _op->'args'->>'l1_author', _op->'args'->>'permlink';
+    END IF;
+    IF __bp.attested_block IS NOT NULL THEN
+      RAISE EXCEPTION 'attest_post: % already attested', _op->'args'->>'permlink';
+    END IF;
+    IF __bp.attester <> (_op->'args'->>'author') THEN
+      RAISE EXCEPTION 'attest_post: attester mismatch (comment expects %, op claims %)',
+        __bp.attester, _op->'args'->>'author';
+    END IF;
+
+    __attest_hash := decode(regexp_replace(_op->'args'->>'content_hash', '^sha256:', ''), 'hex');
+    IF __bp.content_hash IS DISTINCT FROM __attest_hash THEN
+      RAISE EXCEPTION 'attest_post: content_hash mismatch for %/%',
+        _op->'args'->>'l1_author', _op->'args'->>'permlink';
+    END IF;
+
+    UPDATE bridge_posts SET attested_block = _block_num
+      WHERE l1_author = __bp.l1_author AND permlink = __bp.permlink;
+  END IF;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Main loop. Like l2.app_main, but per block range it FIRST indexes disavowed gate
+-- comments (so an attest in the range sees its target -- a comment is always in the same
+-- or an earlier block than its attest, and within a block its op-id is lower) and THEN
+-- runs the framework driver for our custom_jsons. Gated on {l2, lite_account} so we never
+-- run ahead of the authority/account state we depend on.
+--
+-- No SET search_path (must stay non-atomic for app_next_iteration's commits); it inherits
+-- the caller's path, which puts this app's schema first so context views / l2_* tables /
+-- callbacks resolve unqualified.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE PROCEDURE main(IN _context hive.context_name, IN _max_block INT = NULL)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  __range      hive.blocks_range := (0, 0);
+  __depends_on hive.context_name[] := ARRAY['l2', 'lite_account']::hive.context_name[];
+  __dep_head   INT;
+  __limit      INT;
+BEGIN
+  RAISE NOTICE 'lite_posts entering main loop (depends on %); last processed block: %',
+    __depends_on, hive.app_get_current_block_num(_context);
+  LOOP
+    SELECT MIN(hive.app_get_current_block_num(d)) INTO __dep_head FROM unnest(__depends_on) AS d;
+    __limit := LEAST(_max_block, __dep_head);
+
+    CALL hive.app_next_iteration(_context, __range, _override_max_batch => NULL, _limit => __limit);
+
+    IF __range IS NULL THEN
+      IF _max_block IS NOT NULL AND hive.app_get_current_block_num(_context) >= _max_block THEN
+        RETURN;
+      END IF;
+      CONTINUE;
+    END IF;
+
+    PERFORM index_bridge_comments(__range.first_block, __range.last_block);
+    PERFORM l2.process_block_range(_context::text, __range.first_block, __range.last_block);
+  END LOOP;
+END
+$$;

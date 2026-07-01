@@ -1,0 +1,6 @@
+*.log
+scripts/*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+lite_account_e2e_report.xml
