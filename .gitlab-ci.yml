@@ -15,7 +15,7 @@ variables:
   # HAF_COMMIT to the matching HAF revision (a clone provides the test-tools harness
   # under tests/integration/haf-local-tools). Once the C funcs are in develop, point
   # HAF_TESTNET_IMAGE at the stock develop testnet image.
-  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:ac98fd14"
+  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:0d00be3f"
   #HAF_COMMIT: "develop"
   HAF_COMMIT: "efrias/l2-framework"
   # lite_posts is a CONSUMER of BOTH the l2_framework AND the lite_account app: both are

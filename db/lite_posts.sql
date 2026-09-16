@@ -258,32 +258,35 @@ $$;
 -- the caller's path, which puts this app's schema first so context views / l2_* tables /
 -- callbacks resolve unqualified.
 -- ---------------------------------------------------------------------------
+-- Per-range work (the procedure the HAF application registry records for this app and
+-- a generic block-processing driver CALLs; l2.app_main dispatches to it too): index the
+-- registered gates' disavowed comments for the range FIRST, then run the L2 ops. A
+-- comment is always in the same or an earlier block (and a lower op id) than the
+-- attest_post that claims it, so it is indexed before that attestation is processed.
+-- search_path pinned (no transaction control here) so context views / l2_* tables /
+-- callbacks resolve unqualified from a driver session as well.
+CREATE OR REPLACE PROCEDURE process_blocks(_block_range hive.blocks_range)
+LANGUAGE plpgsql
+SET search_path TO lite_posts, l2, hive, hafd, public
+AS $$
+BEGIN
+  PERFORM index_bridge_comments(_block_range.first_block, _block_range.last_block);
+  PERFORM l2.process_block_range('lite_posts', _block_range.first_block, _block_range.last_block);
+END
+$$;
+
+-- Main loop — the generic framework driver (classic eternal CALL / bounded test form);
+-- it dispatches each range to process_blocks above. Gated on {l2, lite_account} by
+-- the HAF application registry (registration below).
+-- No SET search_path (must stay non-atomic for app_next_iteration's commits).
 CREATE OR REPLACE PROCEDURE main(IN _context hive.context_name, IN _max_block INT = NULL)
 LANGUAGE plpgsql
 AS $$
-DECLARE
-  __range      hive.blocks_range := (0, 0);
-  __depends_on hive.context_name[] := ARRAY['l2', 'lite_account']::hive.context_name[];
-  __dep_head   INT;
-  __limit      INT;
 BEGIN
-  RAISE NOTICE 'lite_posts entering main loop (depends on %); last processed block: %',
-    __depends_on, hive.app_get_current_block_num(_context);
-  LOOP
-    SELECT MIN(hive.app_get_current_block_num(d)) INTO __dep_head FROM unnest(__depends_on) AS d;
-    __limit := LEAST(_max_block, __dep_head);
-
-    CALL hive.app_next_iteration(_context, __range, _override_max_batch => NULL, _limit => __limit);
-
-    IF __range IS NULL THEN
-      IF _max_block IS NOT NULL AND hive.app_get_current_block_num(_context) >= _max_block THEN
-        RETURN;
-      END IF;
-      CONTINUE;
-    END IF;
-
-    PERFORM index_bridge_comments(__range.first_block, __range.last_block);
-    PERFORM l2.process_block_range(_context::text, __range.first_block, __range.last_block);
-  END LOOP;
+  CALL l2.app_main(_context, _max_block);
 END
 $$;
+
+SELECT l2.register_app('lite_posts'::hive.context_name,
+                       ARRAY['l2', 'lite_account']::hive.context_name[],
+                       'lite_posts.process_blocks');
