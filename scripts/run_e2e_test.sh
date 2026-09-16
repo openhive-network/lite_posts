@@ -57,7 +57,7 @@ echo "Installing the test-tools (poetry) environment ..."
 docker exec "$CONTAINER" bash -lc '
   set -e
   export PATH="$HOME/.local/bin:$PATH"
-  python3.14 -m pip install -q pipx
+  python3.14 -m pip install -q --break-system-packages pipx   # PEP 668: the HAF image's Python is Debian-managed; throwaway container
   python3.14 -m pipx install poetry==2.1.3 >/dev/null
   cd /haf_src/tests/integration/haf-local-tools && poetry install
 '
