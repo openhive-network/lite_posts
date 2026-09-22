@@ -22,9 +22,9 @@ variables:
   # installed first (schemas `l2` and `lite_account`). Clone them for the e2e test; point
   # these at the repos + refs that contain their db/ install scripts.
   L2_FRAMEWORK_PROJECT: "efrias/l2_framework"
-  L2_FRAMEWORK_COMMIT: "registry-integration"   # TODO: back to master once merged
+  L2_FRAMEWORK_COMMIT: "master"
   LITE_ACCOUNT_PROJECT: "efrias/lite_account"
-  LITE_ACCOUNT_COMMIT: "registry-integration"   # TODO: back to master once merged
+  LITE_ACCOUNT_COMMIT: "master"
 
 include:
 - template: Workflows/Branch-Pipelines.gitlab-ci.yml
