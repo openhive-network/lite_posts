@@ -6,7 +6,8 @@ Exercises the whole flow end to end against a testnet HAF with all three apps in
   1. a GATE (an L1 account) self-registers via `register_gate`, authorized by its OWN L1
      posting key (did:hive fast path) -- a wrong signer must fail.
   2. the gate posts real comment_operations, some carrying the disavowal marker
-     {"lite_bridge":{"attester":"<lite-name>", "alg":"lite-comment-v1"}} in json_metadata.
+     {"lite_posts":{"attester":"<lite-name>", "alg":"lite-comment-v1"}} in json_metadata
+     (the marker key = the lite_posts custom_json id of the deployment).
      lite_posts indexes ONLY marked comments authored by REGISTERED gates.
   3. a lite account claims a marked comment via `attest_post`, signed by its posting key;
      the app checks the named attester + a content_hash recomputed from the on-chain
@@ -46,8 +47,13 @@ from haf_local_tools.system.haf import connect_nodes
 REPO_ROOT = Path(os.getenv("LITE_POSTS_DIR", Path(__file__).resolve().parents[2]))
 L2_FRAMEWORK_DIR = Path(os.getenv("L2_FRAMEWORK_DIR", REPO_ROOT.parent / "l2_framework"))
 LITE_ACCOUNT_DIR = Path(os.getenv("LITE_ACCOUNT_DIR", REPO_ROOT.parent / "lite_account"))
-LP = "lite_posts"       # this app's schema / context / custom_json id / in-body `app`
-LA = "lite_account"
+LP_SCHEMA = "lite_posts"      # schema / HAF context (fixed)
+LA_SCHEMA = "lite_account"
+# custom_json ids (= in-body `app`; LP is also the json_metadata marker key). Overridable
+# so the test can run in a separate on-chain namespace (e.g. lite_posts_test), exactly
+# as a test deployment would.
+LP = os.getenv("LITE_POSTS_APP_ID", LP_SCHEMA)
+LA = os.getenv("LITE_ACCOUNT_APP_ID", LA_SCHEMA)
 
 
 # --------------------------------------------------------------------------- #
@@ -56,8 +62,11 @@ LA = "lite_account"
 def install_apps(haf_node) -> None:
     """Install l2_framework (schema `l2`), then lite_account, then lite_posts."""
     url = haf_node.database_url
-    for d in (L2_FRAMEWORK_DIR, LITE_ACCOUNT_DIR, REPO_ROOT):
-        subprocess.run([str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
+    for d, app_id in ((L2_FRAMEWORK_DIR, None), (LITE_ACCOUNT_DIR, LA), (REPO_ROOT, LP)):
+        args = [str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}"]
+        if app_id is not None:
+            args.append(f"--app-id={app_id}")
+        subprocess.run(args, check=True)
 
 
 def _run_loop(url: str, schema: str, head: int) -> None:
@@ -72,8 +81,8 @@ def drive_to_head(haf_node, head: int) -> None:
     # dependency order: framework (L1 authority) -> lite_account (lite authority) ->
     # lite_posts (indexes gate comments + processes attestations).
     _run_loop(haf_node.database_url, "l2", head)
-    _run_loop(haf_node.database_url, LA, head)
-    _run_loop(haf_node.database_url, LP, head)
+    _run_loop(haf_node.database_url, LA_SCHEMA, head)
+    _run_loop(haf_node.database_url, LP_SCHEMA, head)
 
 
 # --------------------------------------------------------------------------- #
@@ -258,7 +267,7 @@ def test_lite_posts_attestation(haf_node):
     wallet.api.post_comment("initminer", "base", "", "test", "base", "body", "{}")
 
     def marked_meta(attester: str) -> str:
-        return json.dumps({"lite_bridge": {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
+        return json.dumps({LP: {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
 
     def post_comment(author: str, permlink: str, meta: str):
         # cli_wallet (C++) path, so parent_author/etc. don't hit the strict Python schema.
@@ -269,7 +278,7 @@ def test_lite_posts_attestation(haf_node):
     post_comment("gate1", "p-jump", marked_meta("alice"))     # -> bob attests (mismatch)
     post_comment("gate1", "p-hash", marked_meta("alice"))     # -> alice attests wrong hash
     post_comment("gate1", "p-double", marked_meta("alice"))   # -> alice attests twice
-    post_comment("gate1", "p-nomark", json.dumps({"tags": TAGS}))  # no lite_bridge -> not indexed
+    post_comment("gate1", "p-nomark", json.dumps({"tags": TAGS}))  # no marker -> not indexed
     # a marked comment from an UNregistered account (gate2) -> not indexed (registry filter)
     wallet.api.import_key(gate2_post.private_key)
     post_comment("gate2", "p-unreg", marked_meta("alice"))

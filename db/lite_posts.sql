@@ -32,8 +32,9 @@
 --       -- the lite account `author` claims authorship of the gate's bridged comment at
 --       (l1_author, permlink). Authorized by (did:lite:author, posting).
 --
--- Disavowal marker (placed by the gate in the comment_operation.json_metadata):
---   { ..., "lite_bridge": { "attester": "<lite-name>", "alg": "lite-comment-v1" } }
+-- Disavowal marker (placed by the gate in the comment_operation.json_metadata), keyed
+-- by this app's custom_json id (so a test namespace never marks release comments):
+--   { ..., "lite_posts": { "attester": "<lite-name>", "alg": "lite-comment-v1" } }
 -- Presence => the comment is bridged/claimable; `attester` names who may claim it. A
 -- comment WITHOUT this marker is an ordinary gate post and cannot be attested.
 --
@@ -81,7 +82,7 @@ BEGIN
   CREATE TABLE IF NOT EXISTS bridge_posts (
     l1_author      TEXT   NOT NULL,   -- gate account that posted the comment
     permlink       TEXT   NOT NULL,
-    attester       TEXT   NOT NULL,   -- expected lite name (from lite_bridge.attester)
+    attester       TEXT   NOT NULL,   -- expected lite name (from the marker's attester)
     content_hash   BYTEA  NOT NULL,   -- sha256(chain_id || JCS(content)) of the on-chain comment
     comment_op_id  BIGINT NOT NULL,   -- HAF operation id of the comment_operation
     comment_block  INT    NOT NULL,
@@ -93,9 +94,35 @@ BEGIN
   -- standardized framework dedup + receipt + multi-part buffer tables
   PERFORM l2.setup_app_tables(__schema);
 
+  -- On-chain identity of this app: the custom_json id it listens on (= the in-body
+  -- `app` field = the json_metadata marker key). Defaults to the schema name; a
+  -- deployment can override it at install (psql: SET custom.app_id = '...'; installer:
+  -- --app-id=NAME) so test traffic lives in its own namespace and never collides with
+  -- the release names. Install-time config, not chain state, so deliberately NOT
+  -- registered with HAF.
+  CREATE TABLE IF NOT EXISTS app_config (
+    key   TEXT NOT NULL,
+    value TEXT NOT NULL,
+    CONSTRAINT pk_app_config PRIMARY KEY (key)
+  );
+  INSERT INTO app_config (key, value)
+  VALUES ('custom_json_id', COALESCE(NULLIF(current_setting('custom.app_id', true), ''), __schema))
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
   -- index to find our custom_jsons quickly
-  PERFORM hive.create_custom_json_type_index(ARRAY['lite_posts']);
+  PERFORM hive.create_custom_json_type_index(ARRAY[(SELECT value FROM app_config WHERE key = 'custom_json_id')]);
 END
+$$;
+
+-- The custom_json id this installation listens on; also the json_metadata key of the
+-- disavowal marker (see app_config above).
+CREATE OR REPLACE FUNCTION custom_json_id()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SET search_path TO lite_posts, public
+AS $$
+  SELECT value FROM app_config WHERE key = 'custom_json_id'
 $$;
 
 -- reverse lookup for the future lite "blog"/profile (post-v1); only attested rows.
@@ -135,6 +162,7 @@ DECLARE
   __r       RECORD;
   __md      JSONB;
   __content JSONB;
+  __marker  TEXT := custom_json_id();   -- json_metadata key of the disavowal marker
 BEGIN
   FOR __r IN
     SELECT ao.operation_id, ao.block_num, ov.body_value AS bv
@@ -152,8 +180,8 @@ BEGIN
     EXCEPTION WHEN others THEN
       __md := NULL;
     END;
-    CONTINUE WHEN __md IS NULL OR jsonb_typeof(__md) <> 'object' OR NOT (__md ? 'lite_bridge');
-    CONTINUE WHEN (__md->'lite_bridge'->>'attester') IS NULL;
+    CONTINUE WHEN __md IS NULL OR jsonb_typeof(__md) <> 'object' OR NOT (__md ? __marker);
+    CONTINUE WHEN (__md->__marker->>'attester') IS NULL;
 
     __content := jsonb_build_object(
       'parent_author',   __r.bv->>'parent_author',
@@ -166,7 +194,7 @@ BEGIN
     INSERT INTO bridge_posts(l1_author, permlink, attester, content_hash, comment_op_id, comment_block)
     VALUES (__r.bv->>'author',
             __r.bv->>'permlink',
-            __md->'lite_bridge'->>'attester',
+            __md->__marker->>'attester',
             hive.l2_transaction_digest(__content, NULL),
             __r.operation_id,
             __r.block_num)
@@ -271,7 +299,7 @@ SET search_path TO lite_posts, l2, hive, hafd, public
 AS $$
 BEGIN
   PERFORM index_bridge_comments(_block_range.first_block, _block_range.last_block);
-  PERFORM l2.process_block_range('lite_posts', _block_range.first_block, _block_range.last_block);
+  PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block);
 END
 $$;
 
