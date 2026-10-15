@@ -22,7 +22,7 @@ variables:
   # installed first (schemas `l2` and `lite_account`). Clone them for the e2e test; point
   # these at the repos + refs that contain their db/ install scripts.
   L2_FRAMEWORK_PROJECT: "efrias/l2_framework"
-  L2_FRAMEWORK_COMMIT: "efrias/schema-vs-app-id"
+  L2_FRAMEWORK_COMMIT: "master"
   LITE_ACCOUNT_PROJECT: "efrias/lite_account"
   LITE_ACCOUNT_COMMIT: "efrias/app-id-namespace"
 
