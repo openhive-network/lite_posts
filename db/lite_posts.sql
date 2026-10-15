@@ -167,7 +167,7 @@ BEGIN
   FOR __r IN
     SELECT ao.operation_id, ao.block_num, ov.body_value AS bv
     FROM bridge_gates g
-    JOIN hafd.accounts a ON a.name = g.account_name
+    JOIN accounts_view a ON a.name = g.account_name   -- context view: fork-aware, sees reversible accounts
     JOIN account_operations_view ao
          ON ao.transacting_account_id = a.id AND ao.op_type_id = __comment_type_id
     JOIN operations_view ov ON ov.id = ao.operation_id
