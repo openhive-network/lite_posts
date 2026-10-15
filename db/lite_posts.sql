@@ -299,7 +299,7 @@ SET search_path TO lite_posts, l2, hive, hafd, public
 AS $$
 BEGIN
   PERFORM index_bridge_comments(_block_range.first_block, _block_range.last_block);
-  PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block);
+  PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block, current_schema());
 END
 $$;
 
