@@ -23,7 +23,7 @@ variables:
   L2_FRAMEWORK_PROJECT: "hive/l2_framework"
   L2_FRAMEWORK_COMMIT: "master"
   LITE_ACCOUNT_PROJECT: "hive/lite_account"
-  LITE_ACCOUNT_COMMIT: "efrias/app-id-namespace"
+  LITE_ACCOUNT_COMMIT: "master"
 
 include:
 - template: Workflows/Branch-Pipelines.gitlab-ci.yml
