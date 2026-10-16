@@ -22,7 +22,7 @@ variables:
   # these at the repos + refs that contain their db/ install scripts.
   L2_FRAMEWORK_PROJECT: "hive/l2_framework"
   L2_FRAMEWORK_COMMIT: "master"
-  LITE_ACCOUNT_PROJECT: "efrias/lite_account"
+  LITE_ACCOUNT_PROJECT: "hive/lite_account"
   LITE_ACCOUNT_COMMIT: "efrias/app-id-namespace"
 
 include:
@@ -107,7 +107,7 @@ test_e2e:
   script:
   # Clone HAF (only for the test-tools harness -- hived comes from HAF_TESTNET_IMAGE), the
   # l2_framework, and lite_account (both installed first). All clones use this job's token,
-  # so hive/haf, hive/l2_framework and efrias/lite_account must each allow this project's
+  # so hive/haf, hive/l2_framework and hive/lite_account must each allow this project's
   # CI job token (add lite_posts to their CI job-token allowlists if private).
   - git clone --depth 1 --branch "$HAF_COMMIT"
       "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/hive/haf.git" haf_src
