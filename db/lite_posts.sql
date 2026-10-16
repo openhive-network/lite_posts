@@ -189,20 +189,30 @@ AS $$
 DECLARE
   __comment_type_id SMALLINT := (SELECT id FROM hafd.operation_types
                                  WHERE name = 'hive::protocol::comment_operation');
+  -- A bridge comment can only follow its gate's registration, so blocks before the first
+  -- registration (or the whole range, when no gate is registered) are skipped outright.
+  __first_gate_block INT := (SELECT min(registered_block) FROM bridge_gates
+                             WHERE _gate IS NULL OR account_name = _gate);
   __r       RECORD;
   __md      JSONB;
   __content JSONB;
   __marker  TEXT := custom_json_id();   -- json_metadata key of the disavowal marker
 BEGIN
+  IF __first_gate_block IS NULL THEN
+    RETURN;
+  END IF;
+
+  -- Driven by the block range over HAF's (op_type_id, block_num) index: the comment's author
+  -- IS its transacting account, so the gate match reads the op body and never touches
+  -- account_operations, whose block_num is a computed column the planner cannot bound
+  -- (the earlier join scanned all of hafd.operations on a mainnet node).
   FOR __r IN
-    SELECT ao.operation_id, ao.block_num, ov.body_value AS bv
-    FROM bridge_gates g
-    JOIN accounts_view a ON a.name = g.account_name   -- context view: fork-aware, sees reversible accounts
-    JOIN account_operations_view ao
-         ON ao.transacting_account_id = a.id AND ao.op_type_id = __comment_type_id
-    JOIN operations_view ov ON ov.id = ao.operation_id
-    WHERE ao.block_num BETWEEN _first_block AND _last_block
-      AND g.registered_block < ao.block_num          -- registered strictly before the comment
+    SELECT ov.id AS operation_id, ov.block_num, ov.body_value AS bv
+    FROM operations_view ov                          -- context view: fork-aware
+    JOIN bridge_gates g ON g.account_name = ov.body_value->>'author'
+    WHERE ov.op_type_id = __comment_type_id
+      AND ov.block_num BETWEEN GREATEST(_first_block, __first_gate_block + 1) AND _last_block
+      AND g.registered_block < ov.block_num          -- registered strictly before the comment
       AND (_gate IS NULL OR g.account_name = _gate)
   LOOP
     -- comment json_metadata is a free-form STRING on-chain; tolerate non-JSON.
