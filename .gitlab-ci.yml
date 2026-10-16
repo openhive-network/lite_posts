@@ -1,6 +1,7 @@
 stages:
 - lint
 - test
+- build
 
 variables:
   DOCKER_BUILDER_TAG: "latest"
@@ -134,3 +135,24 @@ test_e2e_test_namespace:
   variables:
     LITE_ACCOUNT_APP_ID: "lite_account_test"
     LITE_POSTS_APP_ID: "lite_posts_test"
+
+# App image (install_app | process_blocks entrypoints), same pattern as l2_framework:
+# <registry>/<project>/lite-posts:<short sha>, plus :latest on the default branch and the tag
+# name on protected tags.
+build_images:
+  extends: .docker_image_builder_job_template
+  stage: build
+  before_script:
+  - !reference [.docker_image_builder_job_template, before_script]
+  - |
+    echo -e "\e[0Ksection_start:$(date +%s):login[collapsed=true]\r\e[0KLogging to Docker registry..."
+    docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+    echo -e "\e[0Ksection_end:$(date +%s):login\r\e[0K"
+  - |
+    export DOCKER_BUILDKIT=1
+  script:
+  - |
+    export DOCKER_BUILDKIT=1
+    $CI_PROJECT_DIR/scripts/build_images.sh --push
+  tags:
+  - public-runner-docker

@@ -61,7 +61,15 @@ echo "Installing the test-tools (poetry) environment ..."
 docker exec "$CONTAINER" bash -lc '
   set -e
   export PATH="$HOME/.local/bin:$PATH"
-  python3.14 -m pip install -q --break-system-packages pipx   # PEP 668: Debian-managed Python in the HAF image; throwaway container
+  # PEP 668: Debian-managed Python in the HAF image; throwaway container. The image points
+  # pip at an internal cache whose name resolves flakily (IPv6-only record), so retry and
+  # finally fall back to the public index.
+  pip_install() { python3.14 -m pip install -q --break-system-packages pipx; }
+  pip_install || { sleep 5; pip_install; } || { sleep 10; pip_install; } || {
+    echo "pip via ${PIP_INDEX_URL:-default index} failed; falling back to public PyPI"
+    unset PIP_INDEX_URL PIP_TRUSTED_HOST
+    pip_install
+  }
   python3.14 -m pipx install poetry==2.1.3 >/dev/null
   cd /haf_src/tests/integration/haf-local-tools && poetry install
 '

@@ -53,6 +53,9 @@ committed and visible.
 ```bash
 ./scripts/install_app.sh --postgres-url="postgresql://haf_admin@haf:5432/haf_block_log" \
                          --hivemind-role=hivemind_user   # optional: grants SELECT on attested_posts
+# also: --app-id=NAME (custom_json id, e.g. lite_posts_test for a test namespace) and
+#       --start-block=NUMBER|head (first block to scan; only for a fresh deployment or a new
+#       namespace -- earlier blocks, and the gate comments in them, are never indexed)
 ```
 
 Then run the loop (the usual HAF app pattern):

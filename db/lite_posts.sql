@@ -51,6 +51,8 @@ DO $$
 DECLARE
   __schema VARCHAR;
   __is_forking BOOLEAN;
+  __start_block TEXT;
+  __first_block INT;
 BEGIN
   SHOW SEARCH_PATH INTO __schema;
   __is_forking := COALESCE(current_setting('custom.is_forking', true), 'true')::BOOLEAN;
@@ -60,9 +62,29 @@ BEGIN
     RETURN;
   END IF;
 
+  -- Optional start block (custom.start_block = block number, or 'head' for HAF's current
+  -- irreversible block): blocks before it are never scanned. Only sound when no op of this
+  -- app can precede it (a fresh deployment, or a new custom_json namespace); L1 history the
+  -- app relies on (authorities, accounts) comes from the framework, which always syncs from
+  -- genesis. HAF lets the block be set only while the context is detached; the first
+  -- app_next_iteration attaches it.
+  __start_block := NULLIF(current_setting('custom.start_block', true), '');
+  IF __start_block IS NOT NULL THEN
+    IF __start_block = 'head' THEN
+      SELECT consistent_block INTO __first_block FROM hafd.hive_state;
+    ELSE
+      __first_block := __start_block::INT;
+    END IF;
+  END IF;
+
   PERFORM hive.app_create_context(
-    _name => __schema, _schema => __schema, _is_forking => __is_forking
+    _name => __schema, _schema => __schema, _is_forking => __is_forking,
+    _is_attached => (__first_block IS NULL OR __first_block <= 1)
   );
+  IF __first_block IS NOT NULL AND __first_block > 1 THEN
+    PERFORM hive.app_set_current_block_num(__schema, __first_block - 1);
+    RAISE NOTICE 'Context % starts at block % (earlier blocks are not scanned).', __schema, __first_block;
+  END IF;
 
   -- Gate registry: L1 accounts whose disavowed comments we index. This is a
   -- scan/throughput optimization (limits the comment-indexing pass, §4.0 of the design
