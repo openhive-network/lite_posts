@@ -150,7 +150,15 @@ CREATE OR REPLACE VIEW attested_posts AS
 -- account_operations_view (fork-aware + account-indexed), filtering by the gate as the
 -- TRANSACTING (signing) account so we get the gate's OWN comments, not replies to it.
 -- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION index_bridge_comments(_first_block INT, _last_block INT)
+--
+-- Determinism across batch sizes: a comment is indexed iff its gate was registered in an
+-- EARLIER block (registered_block < comment block), never "iff the gate row exists when
+-- this pass runs". The context views span the whole range in flight, and process_blocks
+-- runs this pass before the range's L2 ops, so without the block comparison the outcome
+-- would depend on where range boundaries fall (massive vs live sync). A gate registered
+-- INSIDE the range gets its later comments indexed by l2_apply(register_gate) (see
+-- there), which calls this with _gate set.
+CREATE OR REPLACE FUNCTION index_bridge_comments(_first_block INT, _last_block INT, _gate TEXT DEFAULT NULL)
 RETURNS VOID
 LANGUAGE plpgsql
 VOLATILE
@@ -172,6 +180,8 @@ BEGIN
          ON ao.transacting_account_id = a.id AND ao.op_type_id = __comment_type_id
     JOIN operations_view ov ON ov.id = ao.operation_id
     WHERE ao.block_num BETWEEN _first_block AND _last_block
+      AND g.registered_block < ao.block_num          -- registered strictly before the comment
+      AND (_gate IS NULL OR g.account_name = _gate)
   LOOP
     -- comment json_metadata is a free-form STRING on-chain; tolerate non-JSON.
     __md := NULL;
@@ -239,11 +249,24 @@ AS $$
 DECLARE
   __bp          bridge_posts%ROWTYPE;
   __attest_hash BYTEA;
+  __range_end   INT;
 BEGIN
   IF _op->>'method' = 'register_gate' THEN
     INSERT INTO bridge_gates(account_name, registered_block)
       VALUES (_op->'args'->>'account', _block_num)
     ON CONFLICT (account_name) DO NOTHING;   -- re-registration is a harmless no-op
+    IF FOUND THEN
+      -- The range's index pass already ran (before this op) and could not see this gate.
+      -- Index its marked comments from the blocks AFTER this one up to the end of the
+      -- range in flight, so an attest_post later in the same range finds them -- exactly
+      -- what per-block processing would have produced. In live sync the range is this
+      -- block, so there is nothing to do. (context_data_view.current_block_num is the
+      -- range end: HAF sets it for the whole iteration.)
+      SELECT current_block_num INTO __range_end FROM context_data_view;
+      IF __range_end > _block_num THEN
+        PERFORM index_bridge_comments(_block_num + 1, __range_end, _op->'args'->>'account');
+      END IF;
+    END IF;
 
   ELSIF _op->>'method' = 'attest_post' THEN
     -- look the comment up in OUR index (state) -- never a sibling op, never hivemind.
@@ -291,6 +314,8 @@ $$;
 -- registered gates' disavowed comments for the range FIRST, then run the L2 ops. A
 -- comment is always in the same or an earlier block (and a lower op id) than the
 -- attest_post that claims it, so it is indexed before that attestation is processed.
+-- The result must not depend on the range size (see index_bridge_comments and the
+-- register_gate branch of l2_apply for how a gate registered mid-range is handled).
 -- search_path pinned (no transaction control here) so context views / l2_* tables /
 -- callbacks resolve unqualified from a driver session as well.
 CREATE OR REPLACE PROCEDURE process_blocks(_block_range hive.blocks_range)

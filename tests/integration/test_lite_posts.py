@@ -18,6 +18,9 @@ Scenarios (all comments posted by the registered gate unless noted):
   attester-jump : bob attests a comment whose marker names alice           -> rejected.
   content-hash  : alice attests with a wrong content_hash                    -> rejected.
   double        : alice attests its comment twice           -> first applied, second rejected.
+  mid-batch     : a gate registers, posts and is attested within ONE multi-block batch
+                  (the context given a batching stage, as a replay would) -> indexed and
+                  attested, exactly as block-by-block processing yields.
   non-disavowed : attest a comment with NO marker                           -> rejected.
   unreg-gate    : attest a marked comment from an UNregistered account      -> rejected
                   (never indexed -> the registry filter working).
@@ -33,6 +36,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import test_tools as tt
@@ -209,15 +213,19 @@ def test_lite_posts_attestation(haf_node):
     gate_owner = tt.Account("gate1", secret="owner")
     gate_post = tt.Account("gate1", secret="posting")
     gate2_post = tt.Account("gate2", secret="posting")
+    gate3_post = tt.Account("gate3", secret="posting")   # phase 5: registers mid-batch
     wallet.api.create_account_with_keys("initminer", "gate1", "{}",
                                         gate_owner.public_key, gate_owner.public_key,
                                         gate_post.public_key, gate_owner.public_key)
     wallet.api.create_account_with_keys("initminer", "gate2", "{}",
                                         gate_owner.public_key, gate_owner.public_key,
                                         gate2_post.public_key, gate_owner.public_key)
+    wallet.api.create_account_with_keys("initminer", "gate3", "{}",
+                                        gate_owner.public_key, gate_owner.public_key,
+                                        gate3_post.public_key, gate_owner.public_key)
     # freshly created accounts have 0 RC; the gates must author comment_operations, so
     # power them up (vesting -> RC available immediately; only governance voting is delayed).
-    for g in ("gate1", "gate2"):
+    for g in ("gate1", "gate2", "gate3"):
         wallet.api.transfer_to_vesting("initminer", g, tt.Asset.Test(100))
     wallet.api.import_key(gate_post.private_key)   # gate posts comments + signs register_gate
 
@@ -233,8 +241,8 @@ def test_lite_posts_attestation(haf_node):
         wallet.send([op], broadcast=True, blocking=True)
 
     # ===================================================================== #
-    # Phase 1: gate self-registration (must precede any comment so the gate is
-    # in bridge_gates BEFORE its comments are indexed).
+    # Phase 1: gate self-registration. A gate's comments are indexed only from the block
+    # AFTER its registration (phase 5 shows that holds within one batch too).
     # ===================================================================== #
     broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate1")],
                             future_iso(init_node), [gate_post.public_key]))
@@ -379,3 +387,59 @@ def test_lite_posts_attestation(haf_node):
     assert native["did:lite:alice/p-happy"]["author_reputation"] == 25
     assert native["realuser/re-1"]["parent_author"] == "did:lite:alice"
     assert native["realuser/re-1"]["author"] == "realuser"
+
+    # ===================================================================== #
+    # Phase 5: determinism across batch sizes. A gate registers, posts a marked comment
+    # and the lite account attests it, all BEFORE lite_posts processes any of those
+    # blocks -- and the context is given a batching stage (as a replay deployment would),
+    # so they land in ONE multi-block range. Block-by-block processing (phases 1-3) indexes
+    # the comment because the gate is registered by then; a range-wide index pass that
+    # runs before the range's ops would miss it. The app must behave identically.
+    # ===================================================================== #
+    wallet.api.import_key(gate3_post.private_key)
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate3")],
+                            future_iso(init_node), [gate3_post.public_key]))
+    init_node.wait_number_of_blocks(1)                       # comment strictly after the registration block
+    post_comment("gate3", "p-batch", marked_meta("alice"))   # same content as phase 2 -> same hash
+    attest("alice", "gate3", "p-batch", ch, alice_post.public_key)
+    init_node.wait_number_of_blocks(1)
+    h5 = init_node.get_last_block_number()
+    assert h5 - h3 >= 4, (h3, h5)
+
+    # a batching stage processes irreversible blocks only: wait until HAF has them
+    init_node.wait_for_irreversible_block(h5)
+    haf_node.wait_for_block_with_number(h5)
+    tt.logger.info(f"phase 5: waiting for HAF irreversible >= {h5}")
+    for _ in range(120):
+        if (session.execute(text("SELECT hive.app_get_irreversible_block()")).scalar() or 0) >= h5:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError("HAF irreversible block did not reach h5")
+
+    # dependencies first (block by block, as before); lite_posts itself is still at h3
+    _run_loop(haf_node.database_url, "l2", h5)
+    _run_loop(haf_node.database_url, LA_SCHEMA, h5)
+    assert session.execute(text("SELECT hive.app_get_current_block_num(:c)"), {"c": LP_SCHEMA}).scalar() == h3
+    # give lite_posts a batching stage that kicks in 2+ blocks behind: [h3+1 .. h5] becomes
+    # one range (the app ships without stages today, i.e. one block per range)
+    session.execute(text("""
+        UPDATE hafd.contexts
+        SET stages = ARRAY[hive.stage('MASSIVE_PROCESSING', 2, 10000, '10 seconds'),
+                           hafd.live_stage()]::hafd.application_stages
+        WHERE name = :c"""), {"c": LP_SCHEMA})
+    session.commit()
+    _run_loop(haf_node.database_url, LP_SCHEMA, h5)
+
+    # it really ran as a batch (HAF logs the stage switch) ...
+    stages_used = session.execute(text(
+        "SELECT array_agg(application_stage::text) FROM hafd.contexts_log "
+        "WHERE context_name = :c AND event_type = 'STATE_CHANGED' AND application_block >= :b"),
+        {"c": LP_SCHEMA, "b": h3}).scalar() or []
+    assert "MASSIVE_PROCESSING" in stages_used, stages_used
+    # ... and the outcome equals block-by-block processing: indexed + attested
+    assert gate_registered(session, "gate3")
+    assert bridge_indexed(session, "gate3", "p-batch")
+    assert attested_did(session, "gate3", "p-batch") == "did:lite:alice"
+    c = receipt_counts(session, h3)
+    assert c.get("applied", 0) == 2 and c.get("rejected", 0) == 0, c   # register_gate + attest
