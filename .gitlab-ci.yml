@@ -10,14 +10,12 @@ variables:
   GIT_DEPTH: 0
   GIT_CLONE_PATH: $CI_BUILDS_DIR/fetch/$CI_RUNNER_SHORT_TOKEN/$CI_CONCURRENT_ID/$CI_PROJECT_PATH
   # Testnet HAF image carrying the l2_framework crypto C functions
-  # (hive.l2_transaction_digest / l2_pubkey_to_bytea). Until those land in HAF develop,
-  # set this to a testnet image built from the efrias/l2-framework HAF branch and
-  # HAF_COMMIT to the matching HAF revision (a clone provides the test-tools harness
-  # under tests/integration/haf-local-tools). Once the C funcs are in develop, point
-  # HAF_TESTNET_IMAGE at the stock develop testnet image.
-  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:2a593f5c"
-  #HAF_COMMIT: "develop"
-  HAF_COMMIT: "efrias/l2-framework"
+  # (hive.l2_transaction_digest / l2_pubkey_to_bytea; in HAF develop since haf!1014).
+  # HAF tags images by the last commit touching HAF sources (tests excluded), so this is
+  # develop's last source commit, not necessarily its head. HAF_COMMIT selects the HAF
+  # checkout cloned for the test-tools harness (tests/integration/haf-local-tools).
+  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd"
+  HAF_COMMIT: "develop"
   # lite_posts is a CONSUMER of BOTH the l2_framework AND the lite_account app: both are
   # installed first (schemas `l2` and `lite_account`). Clone them for the e2e test; point
   # these at the repos + refs that contain their db/ install scripts.
