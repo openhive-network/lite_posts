@@ -18,6 +18,7 @@ Scenarios (all comments posted by the registered gate unless noted):
   attester-jump : bob attests a comment whose marker names alice           -> rejected.
   content-hash  : alice attests with a wrong content_hash                    -> rejected.
   double        : alice attests its comment twice           -> first applied, second rejected.
+  bad-signer    : alice's attestation signed by bob's posting key        -> auth_failed.
   mid-batch     : a gate registers, posts and is attested within ONE multi-block batch
                   (the context given a batching stage, as a replay would) -> indexed and
                   attested, exactly as block-by-block processing yields.
@@ -235,7 +236,7 @@ def test_lite_posts_attestation(haf_node):
     for a in (alice_post, bob_post):
         wallet.api.import_key(a.private_key)
 
-    def broadcast(app_id: str, tx: dict):
+    def broadcast(app_id: str, tx: dict) -> None:
         op = CustomJsonOperation(required_auths=[], required_posting_auths=[relay],
                                  id_=app_id, json_=json.dumps(tx))
         wallet.send([op], broadcast=True, blocking=True)
@@ -277,7 +278,7 @@ def test_lite_posts_attestation(haf_node):
     def marked_meta(attester: str) -> str:
         return json.dumps({LP: {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
 
-    def post_comment(author: str, permlink: str, meta: str):
+    def post_comment(author: str, permlink: str, meta: str) -> None:
         # cli_wallet (C++) path, so parent_author/etc. don't hit the strict Python schema.
         wallet.api.post_comment(author, permlink, PARENT_A, PARENT_P, TITLE, BODY, meta)
         init_node.wait_number_of_blocks(2)   # clear the per-author 3s reply interval
@@ -286,6 +287,7 @@ def test_lite_posts_attestation(haf_node):
     post_comment("gate1", "p-jump", marked_meta("alice"))     # -> bob attests (mismatch)
     post_comment("gate1", "p-hash", marked_meta("alice"))     # -> alice attests wrong hash
     post_comment("gate1", "p-double", marked_meta("alice"))   # -> alice attests twice
+    post_comment("gate1", "p-badsig", marked_meta("alice"))   # -> alice attests, bob's key signs
     post_comment("gate1", "p-nomark", json.dumps({"tags": TAGS}))  # no marker -> not indexed
     # a marked comment from an UNregistered account (gate2) -> not indexed (registry filter)
     wallet.api.import_key(gate2_post.private_key)
@@ -297,7 +299,7 @@ def test_lite_posts_attestation(haf_node):
     drive_to_head(haf_node, h2)
 
     # indexing: marked gate1 comments are indexed; the no-marker and unregistered-gate ones are not.
-    for pl in ("p-happy", "p-jump", "p-hash", "p-double"):
+    for pl in ("p-happy", "p-jump", "p-hash", "p-double", "p-badsig"):
         assert bridge_indexed(session, "gate1", pl), pl
     assert not bridge_indexed(session, "gate1", "p-nomark")   # no disavowal marker
     assert not bridge_indexed(session, "gate2", "p-unreg")    # gate2 not registered
@@ -310,7 +312,7 @@ def test_lite_posts_attestation(haf_node):
     ch = content_hash(session, PARENT_A, PARENT_P, TITLE, BODY, TAGS)
     exp = future_iso(init_node)
 
-    def attest(author: str, l1_author: str, permlink: str, ch_hex: str, key: str, nonce: str | None = None):
+    def attest(author: str, l1_author: str, permlink: str, ch_hex: str, key: str, nonce: str | None = None) -> None:
         broadcast(LP, signed_tx(session, sign, LP, [attest_op(author, l1_author, permlink, ch_hex)],
                                 exp, [key], nonce=nonce))
 
@@ -323,6 +325,7 @@ def test_lite_posts_attestation(haf_node):
     attest("alice", "gate1", "p-double", ch, alice_post.public_key, nonce="retry")  # rejected: already attested
     attest("alice", "gate1", "p-nomark", ch, alice_post.public_key)            # rejected: not a bridge comment
     attest("alice", "gate2", "p-unreg", ch, alice_post.public_key)             # rejected: gate2 not indexed
+    attest("alice", "gate1", "p-badsig", ch, bob_post.public_key)              # auth_failed: not alice's key
 
     init_node.wait_number_of_blocks(3)
     h3 = init_node.get_last_block_number()
@@ -335,11 +338,13 @@ def test_lite_posts_attestation(haf_node):
     # --- everything else stayed unattested ---
     assert attested_did(session, "gate1", "p-jump") is None      # attester mismatch
     assert attested_did(session, "gate1", "p-hash") is None      # content mismatch
+    assert attested_did(session, "gate1", "p-badsig") is None    # wrong signer
 
-    # receipts for phase 3: 2 applied (p-happy, p-double#1); the rest rejected.
+    # receipts for phase 3: 2 applied (p-happy, p-double#1); p-badsig fails authority; the rest rejected.
     c = receipt_counts(session, h2)
     assert c.get("applied", 0) == 2, c
     assert c.get("rejected", 0) == 5, c   # jump, hash, double#2, nomark, unreg
+    assert c.get("auth_failed", 0) == 1, c   # badsig
 
     # ===================================================================== #
     # Phase 4: the hivemind lite-aware wrapper (S3b) over the REAL attested row
