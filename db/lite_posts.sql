@@ -29,8 +29,23 @@
 --       posting): the gate's own L1 posting key must sign the L2 tx. Scan/throughput
 --       optimization only -- NOT a security primitive (see the design doc).
 --   attest_post { author, l1_author, permlink, content_hash, content_alg }
---       -- the lite account `author` claims authorship of the gate's bridged comment at
---       (l1_author, permlink). Authorized by (did:lite:author, posting).
+--       -- the lite account `author` claims authorship of the CURRENT version of the gate's
+--       bridged comment at (l1_author, permlink). Authorized by (did:lite:author, posting).
+--       Re-attestable: attesting a later version (after a gate edit) moves the attestation
+--       to it; attesting the current version again is applied and changes nothing else.
+--   retract_post { author, l1_author, permlink }
+--       -- the attester `author` records on chain that it withdraws the bridged comment
+--       (its deletion intent), whether or not the gate's L1 delete happened or succeeded.
+--       Authorized by (did:lite:author, posting).
+--
+-- Per-version model: every comment_operation the gate broadcasts for an indexed permlink
+-- is a new VERSION (hivemind replaces title/body in place). The row tracks the latest
+-- version's hash (current_hash) and the hash the lite account last attested
+-- (attested_hash); an attestation is current only while the two are equal, so a gate edit
+-- can never carry an old attestation over to words the lite account did not sign. The
+-- attester is fixed by the FIRST indexed version. A gate's delete_comment_operation sets
+-- deleted_block (cleared again if the permlink is re-created); retract_post sets
+-- retracted_block.
 --
 -- Disavowal marker (placed by the gate in the comment_operation.json_metadata), keyed
 -- by this app's custom_json id (so a test namespace never marks release comments):
@@ -98,20 +113,38 @@ BEGIN
   PERFORM hive.app_register_table(__schema, 'bridge_gates', __schema);
 
   -- The bridged-comment index AND attestation state in one table: one row per disavowed
-  -- gate comment. The row is created when the comment is indexed (claimable); attested_block
-  -- is set when a valid attest_post claims it. PK (l1_author, permlink) is the forward join
-  -- key hivemind uses AND the "first claim wins" guard.
+  -- gate comment. The row is created when the comment's first marked version is indexed
+  -- (claimable); every later gate version of the permlink updates current_hash. PK
+  -- (l1_author, permlink) is the forward join key hivemind uses.
   CREATE TABLE IF NOT EXISTS bridge_posts (
-    l1_author      TEXT   NOT NULL,   -- gate account that posted the comment
-    permlink       TEXT   NOT NULL,
-    attester       TEXT   NOT NULL,   -- expected lite name (from the marker's attester)
-    content_hash   BYTEA  NOT NULL,   -- sha256(chain_id || JCS(content)) of the on-chain comment
-    comment_op_id  BIGINT NOT NULL,   -- HAF operation id of the comment_operation
-    comment_block  INT    NOT NULL,
-    attested_block INT,                -- NULL until claimed
+    l1_author       TEXT   NOT NULL,   -- gate account that posted the comment
+    permlink        TEXT   NOT NULL,
+    attester        TEXT   NOT NULL,   -- expected lite name (the FIRST version's marker attester)
+    current_hash    BYTEA  NOT NULL,   -- sha256(chain_id || JCS(content)) of the latest version
+    comment_op_id   BIGINT NOT NULL,   -- HAF operation id of the latest comment_operation
+    comment_block   INT    NOT NULL,
+    attested_hash   BYTEA,             -- the version the attester last claimed; NULL until claimed
+    attested_block  INT,
+    deleted_block   INT,               -- the gate's delete_comment_operation (NULL once re-created)
+    retracted_block INT,               -- the attester's retract_post
     CONSTRAINT pk_bridge_posts PRIMARY KEY (l1_author, permlink)
   );
   PERFORM hive.app_register_table(__schema, 'bridge_posts', __schema);
+
+  -- Every indexed version of a bridged comment. The index pass runs over a whole block
+  -- range before the range's L2 ops, so bridge_posts.current_hash may already reflect an
+  -- edit made AFTER an attest_post in the same range; attest_post/retract_post check the
+  -- version current AS OF their own block here instead, which is what block-by-block
+  -- processing sees (see version_hash_at).
+  CREATE TABLE IF NOT EXISTS bridge_post_versions (
+    l1_author     TEXT   NOT NULL,
+    permlink      TEXT   NOT NULL,
+    comment_op_id BIGINT NOT NULL,
+    comment_block INT    NOT NULL,
+    content_hash  BYTEA  NOT NULL,
+    CONSTRAINT pk_bridge_post_versions PRIMARY KEY (l1_author, permlink, comment_op_id)
+  );
+  PERFORM hive.app_register_table(__schema, 'bridge_post_versions', __schema);
 
   -- standardized framework dedup + receipt + multi-part buffer tables
   PERFORM l2.setup_app_tables(__schema);
@@ -154,19 +187,25 @@ CREATE INDEX IF NOT EXISTS idx_bridge_posts_attester ON bridge_posts (attester) 
 -- The hivemind contract: a stable read view of validly-attested bridged comments.
 -- hivemind (its lite-aware wrapper) LEFT JOINs this on (l1_author, permlink) at SERVING
 -- time. Grant SELECT on it to the role hivemind/PostgREST uses (see install_app.sh /
--- README); internal columns (content_hash, op ids, claim status) stay private.
+-- README); internal columns (hashes, op ids) stay private. A row whose is_current is
+-- false was attested, but the gate has edited the comment since: the on-chain content is
+-- not what the lite account signed.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE VIEW attested_posts AS
   SELECT l1_author,
          permlink,
-         attester                AS lite_author,
-         'did:lite:' || attester AS lite_author_did,
-         attested_block
+         attester                      AS lite_author,
+         'did:lite:' || attester       AS lite_author_did,
+         attested_block,
+         attested_hash = current_hash  AS is_current,
+         retracted_block,
+         deleted_block
   FROM bridge_posts
   WHERE attested_block IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
--- Comment-indexing pass: record disavowed comments authored by registered gates.
+-- Comment-indexing pass: record disavowed comments authored by registered gates, every
+-- later version of them, and their deletion.
 -- Pure state accumulation from L1 base data -- it never inspects a sibling op in the same
 -- transaction; attest_post later reads the STATE this builds. Uses the context's own
 -- account_operations_view (fork-aware + account-indexed), filtering by the gate as the
@@ -189,6 +228,8 @@ AS $$
 DECLARE
   __comment_type_id SMALLINT := (SELECT id FROM hafd.operation_types
                                  WHERE name = 'hive::protocol::comment_operation');
+  __delete_type_id  SMALLINT := (SELECT id FROM hafd.operation_types
+                                 WHERE name = 'hive::protocol::delete_comment_operation');
   -- A bridge comment can only follow its gate's registration, so blocks before the first
   -- registration (or the whole range, when no gate is registered) are skipped outright.
   __first_gate_block INT := (SELECT min(registered_block) FROM bridge_gates
@@ -196,6 +237,8 @@ DECLARE
   __r       RECORD;
   __md      JSONB;
   __content JSONB;
+  __hash    BYTEA;
+  __known   BOOLEAN;
   __marker  TEXT := custom_json_id();   -- json_metadata key of the disavowal marker
 BEGIN
   IF __first_gate_block IS NULL THEN
@@ -206,15 +249,23 @@ BEGIN
   -- IS its transacting account, so the gate match reads the op body and never touches
   -- account_operations, whose block_num is a computed column the planner cannot bound
   -- (the earlier join scanned all of hafd.operations on a mainnet node).
+  -- Versions apply in op order: the first marked one creates the row, later ones update it.
   FOR __r IN
-    SELECT ov.id AS operation_id, ov.block_num, ov.body_value AS bv
+    SELECT ov.id AS operation_id, ov.block_num, ov.op_type_id, ov.body_value AS bv
     FROM operations_view ov                          -- context view: fork-aware
     JOIN bridge_gates g ON g.account_name = ov.body_value->>'author'
-    WHERE ov.op_type_id = __comment_type_id
+    WHERE ov.op_type_id IN (__comment_type_id, __delete_type_id)
       AND ov.block_num BETWEEN GREATEST(_first_block, __first_gate_block + 1) AND _last_block
       AND g.registered_block < ov.block_num          -- registered strictly before the comment
       AND (_gate IS NULL OR g.account_name = _gate)
+    ORDER BY ov.id
   LOOP
+    IF __r.op_type_id = __delete_type_id THEN
+      UPDATE bridge_posts SET deleted_block = __r.block_num
+        WHERE l1_author = __r.bv->>'author' AND permlink = __r.bv->>'permlink';
+      CONTINUE;
+    END IF;
+
     -- comment json_metadata is a free-form STRING on-chain; tolerate non-JSON.
     __md := NULL;
     BEGIN
@@ -222,8 +273,17 @@ BEGIN
     EXCEPTION WHEN others THEN
       __md := NULL;
     END;
-    CONTINUE WHEN __md IS NULL OR jsonb_typeof(__md) <> 'object' OR NOT (__md ? __marker);
-    CONTINUE WHEN (__md->__marker->>'attester') IS NULL;
+    IF __md IS NOT NULL AND jsonb_typeof(__md) <> 'object' THEN
+      __md := NULL;
+    END IF;
+
+    -- A later version of an indexed permlink counts, marked or not and whatever attester
+    -- it names: it replaces the content, so it is what an attestation must now match.
+    PERFORM 1 FROM bridge_posts
+      WHERE l1_author = __r.bv->>'author' AND permlink = __r.bv->>'permlink';
+    __known := FOUND;
+    CONTINUE WHEN NOT __known
+              AND (__md IS NULL OR (__md->__marker->>'attester') IS NULL);
 
     __content := jsonb_build_object(
       'parent_author',   __r.bv->>'parent_author',
@@ -232,17 +292,39 @@ BEGIN
       'body',            __r.bv->>'body',
       'tags',            COALESCE(__md->'tags', '[]'::jsonb)
     );
+    __hash := hive.l2_transaction_digest(__content, NULL);
 
-    INSERT INTO bridge_posts(l1_author, permlink, attester, content_hash, comment_op_id, comment_block)
-    VALUES (__r.bv->>'author',
-            __r.bv->>'permlink',
-            __md->__marker->>'attester',
-            hive.l2_transaction_digest(__content, NULL),
-            __r.operation_id,
-            __r.block_num)
-    ON CONFLICT (l1_author, permlink) DO NOTHING;   -- a comment indexes once
+    IF __known THEN
+      UPDATE bridge_posts
+        SET current_hash = __hash, comment_op_id = __r.operation_id,
+            comment_block = __r.block_num, deleted_block = NULL
+        WHERE l1_author = __r.bv->>'author' AND permlink = __r.bv->>'permlink';
+    ELSE
+      INSERT INTO bridge_posts(l1_author, permlink, attester, current_hash, comment_op_id, comment_block)
+      VALUES (__r.bv->>'author', __r.bv->>'permlink', __md->__marker->>'attester',
+              __hash, __r.operation_id, __r.block_num);
+    END IF;
+
+    INSERT INTO bridge_post_versions(l1_author, permlink, comment_op_id, comment_block, content_hash)
+    VALUES (__r.bv->>'author', __r.bv->>'permlink', __r.operation_id, __r.block_num, __hash);
   END LOOP;
 END
+$$;
+
+-- The hash of the bridged comment's version current at _block_num, i.e. the latest one
+-- indexed in that block or earlier; NULL if the comment was not indexed yet by then.
+-- Block granularity matches block-by-block processing, where a block's comments are
+-- indexed before any of its L2 ops run.
+CREATE OR REPLACE FUNCTION version_hash_at(_l1_author TEXT, _permlink TEXT, _block_num INT)
+RETURNS BYTEA
+LANGUAGE sql
+STABLE
+SET search_path TO lite_posts, public
+AS $$
+  SELECT content_hash FROM bridge_post_versions
+  WHERE l1_author = _l1_author AND permlink = _permlink AND comment_block <= _block_num
+  ORDER BY comment_op_id DESC
+  LIMIT 1
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -254,6 +336,7 @@ $$;
 --                   sign, so an account can only declare ITSELF a gate. Resolved by the
 --                   framework's did:hive fast path; no app resolver involved.
 --   attest_post   : (did:lite:author, posting)  -- the lite account claiming authorship.
+--   retract_post  : (did:lite:author, posting)  -- the attester withdrawing the comment.
 CREATE OR REPLACE FUNCTION l2_op_authority(_op JSONB)
 RETURNS TABLE(account TEXT, role TEXT, alt_group INT)
 LANGUAGE plpgsql
@@ -263,7 +346,7 @@ AS $$
 BEGIN
   IF _op->>'method' = 'register_gate' THEN
     RETURN QUERY SELECT 'did:hive:' || (_op->'args'->>'account'), 'posting'::TEXT, NULL::INT;
-  ELSIF _op->>'method' = 'attest_post' THEN
+  ELSIF _op->>'method' IN ('attest_post', 'retract_post') THEN
     RETURN QUERY SELECT 'did:lite:' || (_op->'args'->>'author'), 'posting'::TEXT, NULL::INT;
   ELSE
     RAISE EXCEPTION 'unknown lite_posts method: %', _op->>'method';
@@ -281,6 +364,7 @@ AS $$
 DECLARE
   __bp          bridge_posts%ROWTYPE;
   __attest_hash BYTEA;
+  __version     BYTEA;
   __range_end   INT;
 BEGIN
   IF _op->>'method' = 'register_gate' THEN
@@ -305,26 +389,43 @@ BEGIN
     SELECT * INTO __bp FROM bridge_posts
       WHERE l1_author = _op->'args'->>'l1_author'
         AND permlink  = _op->'args'->>'permlink';
+    __version := version_hash_at(_op->'args'->>'l1_author', _op->'args'->>'permlink', _block_num);
 
-    IF __bp.l1_author IS NULL THEN
+    IF __version IS NULL THEN   -- also when indexed only later in the range in flight
       RAISE EXCEPTION 'attest_post: no disavowed bridge comment %/%',
         _op->'args'->>'l1_author', _op->'args'->>'permlink';
-    END IF;
-    IF __bp.attested_block IS NOT NULL THEN
-      RAISE EXCEPTION 'attest_post: % already attested', _op->'args'->>'permlink';
     END IF;
     IF __bp.attester <> (_op->'args'->>'author') THEN
       RAISE EXCEPTION 'attest_post: attester mismatch (comment expects %, op claims %)',
         __bp.attester, _op->'args'->>'author';
     END IF;
 
+    -- only the version current at this block can be claimed: a hash of an edited-away
+    -- version is as wrong as a made-up one.
     __attest_hash := decode(regexp_replace(_op->'args'->>'content_hash', '^sha256:', ''), 'hex');
-    IF __bp.content_hash IS DISTINCT FROM __attest_hash THEN
+    IF __version IS DISTINCT FROM __attest_hash THEN
       RAISE EXCEPTION 'attest_post: content_hash mismatch for %/%',
         _op->'args'->>'l1_author', _op->'args'->>'permlink';
     END IF;
 
-    UPDATE bridge_posts SET attested_block = _block_num
+    UPDATE bridge_posts SET attested_hash = __attest_hash, attested_block = _block_num
+      WHERE l1_author = __bp.l1_author AND permlink = __bp.permlink;
+
+  ELSIF _op->>'method' = 'retract_post' THEN
+    SELECT * INTO __bp FROM bridge_posts
+      WHERE l1_author = _op->'args'->>'l1_author'
+        AND permlink  = _op->'args'->>'permlink';
+
+    IF version_hash_at(_op->'args'->>'l1_author', _op->'args'->>'permlink', _block_num) IS NULL THEN
+      RAISE EXCEPTION 'retract_post: no disavowed bridge comment %/%',
+        _op->'args'->>'l1_author', _op->'args'->>'permlink';
+    END IF;
+    IF __bp.attester <> (_op->'args'->>'author') THEN
+      RAISE EXCEPTION 'retract_post: attester mismatch (comment expects %, op claims %)',
+        __bp.attester, _op->'args'->>'author';
+    END IF;
+
+    UPDATE bridge_posts SET retracted_block = _block_num
       WHERE l1_author = __bp.l1_author AND permlink = __bp.permlink;
   END IF;
 END

@@ -42,13 +42,17 @@ BEGIN
     RETURN COALESCE(__raw, '{}'::JSONB);
   END IF;
 
-  -- which posts in this result are validly-attested bridged comments (restricted join)
+  -- which posts in this result are validly-attested bridged comments (restricted join).
+  -- Only a CURRENT attestation counts: a version the gate edited after the lite account
+  -- attested renders as unverified gateway content, under the gate. (The e2e harness
+  -- checks this against a stubbed hivemind endpoint only, not a synced hivemind.)
   SELECT COALESCE(jsonb_object_agg(kk.key, ap.lite_author_did), '{}'::JSONB)
     INTO __remap
   FROM jsonb_object_keys(__raw) AS kk(key)
   JOIN lite_posts.attested_posts ap
     ON ap.l1_author = split_part(kk.key, '/', 1)
-   AND ap.permlink  = split_part(kk.key, '/', 2);
+   AND ap.permlink  = split_part(kk.key, '/', 2)
+   AND ap.is_current;
 
   IF __remap = '{}'::JSONB THEN
     RETURN __raw;   -- no lite posts here -> passthrough (identical to stock hivemind)
