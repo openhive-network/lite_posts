@@ -1,0 +1,66 @@
+# The image AIDEV runs this project's checks in (`environment.image` in
+# .aidev/project.yaml): the HAF *testnet* image itself, as hive/haf's own runtime is
+# the HAF image, so the checks run against the PostgreSQL, extension (with the L2
+# primitives) and hived the app and the l2_framework + lite_account it consumes target. Only the entrypoint is cleared, so
+# AIDEV's argv (.aidev/run-checks.sh …) runs as given; run-checks.sh starts PostgreSQL
+# through /home/hived/docker_entrypoint.sh, as the e2e script does in CI.
+#
+# On top of the base, what scripts/run_e2e_test.sh installs into the container at run
+# time (the suites run with --network none, so it has to be here): git, shellcheck,
+# sqlfluff (CI's lint_sql_scripts, at a release that runs on the image's Python 3.14), rfc8785 + psycopg (tests/jcs), pipx + poetry and the
+# HAF test-tools harness (haf_src/tests/integration/haf-local-tools) of the HAF commit
+# the base image was built from, installed as the image's `hived` user (uid 1000, the
+# uid AIDEV runs the container as) — and the l2_framework and lite_account checkouts the e2e installs first
+# (CI's L2_FRAMEWORK_* and LITE_ACCOUNT_* clones), pinned here by commit.
+#
+# Base: hive/haf/testnet:6f476cfd = HAF develop 46558ea2 (the L2 digest/pubkey C
+# functions). Re-pin HAF's two ARGs together; L2_FRAMEWORK_COMMIT and LITE_ACCOUNT_COMMIT follow
+# hive/l2_framework and hive/lite_account master. Build with .aidev/runtime/build.sh.
+FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:34b5e138ffadfea20f4bc86cc6cc1ba1d774534970ee2d195e6c0927cd32061f
+
+ARG HAF_COMMIT=46558ea2e814fb3af0365896ea7a7a02f4a327a2
+ARG L2_FRAMEWORK_COMMIT=bfe78bb3db7b4f1e0f10ae0d080437cc6af71d79
+ARG LITE_ACCOUNT_COMMIT=e36a7728d7c48317c85006e85016c3ebf9fbf052
+ARG POETRY_VERSION=2.1.3
+ARG SQLFLUFF_VERSION=4.4.0
+
+USER root
+# The base image's pip is pointed at an internal cache (pypi-cache.syncad.com) that
+# only CI hosts reach; build from public PyPI. poetry has its own sources.
+ENV PIP_INDEX_URL=https://pypi.org/simple PIP_TRUSTED_HOST=
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git shellcheck \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3.14 -m pip install -q --break-system-packages "sqlfluff==${SQLFLUFF_VERSION}" rfc8785 "psycopg[binary]" \
+    && mkdir /haf_src /l2_framework /lite_account && chown hived:users /haf_src /l2_framework /lite_account
+
+# The suites reach PostgreSQL over localhost TCP as haf_admin (test-tools' DB_URL);
+# the entrypoint renders this into pg_hba.conf, as run_e2e_test.sh patches it in CI.
+ENV PG_ACCESS="host all all 127.0.0.1/32 trust\nhost all all ::1/128 trust"
+
+USER hived
+# The harness tree is written into at run time (generated_during_* dirs, the staged
+# test modules), so it is cloned and owned by hived.
+RUN cd /haf_src \
+    && git init -q && git remote add origin https://gitlab.syncad.com/hive/haf.git \
+    && git fetch -q --depth 1 origin "${HAF_COMMIT}" && git checkout -q FETCH_HEAD \
+    && rm -rf .git
+# The two apps this one depends on (hive/l2_framework and hive/lite_account master at
+# L2_FRAMEWORK_COMMIT / LITE_ACCOUNT_COMMIT): the e2e installs both before the app, as
+# CI's test_e2e does from clones.
+RUN cd /l2_framework \
+    && git init -q && git remote add origin https://gitlab.syncad.com/hive/l2_framework.git \
+    && git fetch -q --depth 1 origin "${L2_FRAMEWORK_COMMIT}" && git checkout -q FETCH_HEAD \
+    && rm -rf .git
+RUN cd /lite_account \
+    && git init -q && git remote add origin https://gitlab.syncad.com/hive/lite_account.git \
+    && git fetch -q --depth 1 origin "${LITE_ACCOUNT_COMMIT}" && git checkout -q FETCH_HEAD \
+    && rm -rf .git
+RUN python3.14 -m pip install -q --user --break-system-packages pipx \
+    && python3.14 -m pipx install "poetry==${POETRY_VERSION}" \
+    && cd /haf_src/tests/integration/haf-local-tools \
+    && "$HOME/.local/bin/poetry" install \
+    && "$HOME/.local/bin/poetry" run pip install -q rfc8785 "psycopg[binary]"
+
+ENTRYPOINT []
+CMD ["bash"]
