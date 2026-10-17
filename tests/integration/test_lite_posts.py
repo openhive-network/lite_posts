@@ -236,7 +236,7 @@ def test_lite_posts_attestation(haf_node):
     for a in (alice_post, bob_post):
         wallet.api.import_key(a.private_key)
 
-    def broadcast(app_id: str, tx: dict):
+    def broadcast(app_id: str, tx: dict) -> None:
         op = CustomJsonOperation(required_auths=[], required_posting_auths=[relay],
                                  id_=app_id, json_=json.dumps(tx))
         wallet.send([op], broadcast=True, blocking=True)
@@ -278,7 +278,7 @@ def test_lite_posts_attestation(haf_node):
     def marked_meta(attester: str) -> str:
         return json.dumps({LP: {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
 
-    def post_comment(author: str, permlink: str, meta: str):
+    def post_comment(author: str, permlink: str, meta: str) -> None:
         # cli_wallet (C++) path, so parent_author/etc. don't hit the strict Python schema.
         wallet.api.post_comment(author, permlink, PARENT_A, PARENT_P, TITLE, BODY, meta)
         init_node.wait_number_of_blocks(2)   # clear the per-author 3s reply interval
@@ -312,7 +312,7 @@ def test_lite_posts_attestation(haf_node):
     ch = content_hash(session, PARENT_A, PARENT_P, TITLE, BODY, TAGS)
     exp = future_iso(init_node)
 
-    def attest(author: str, l1_author: str, permlink: str, ch_hex: str, key: str, nonce: str | None = None):
+    def attest(author: str, l1_author: str, permlink: str, ch_hex: str, key: str, nonce: str | None = None) -> None:
         broadcast(LP, signed_tx(session, sign, LP, [attest_op(author, l1_author, permlink, ch_hex)],
                                 exp, [key], nonce=nonce))
 
