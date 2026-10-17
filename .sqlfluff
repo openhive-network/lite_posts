@@ -1,0 +1,4 @@
+[sqlfluff]
+dialect = postgres
+# db/lite_posts.sql is just under sqlfluff's default 20000-byte skip limit; lint every file regardless of size.
+large_file_skip_byte_limit = 0

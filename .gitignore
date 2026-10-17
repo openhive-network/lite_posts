@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 .pytest_cache/
 lite_account_e2e_report.xml
+test-results/
+.aidev-artifacts/
