@@ -17,7 +17,7 @@ Scenarios (all comments posted by the registered gate unless noted):
   happy         : alice attests its marked comment with the right hash -> attested_posts row.
   attester-jump : bob attests a comment whose marker names alice           -> rejected.
   content-hash  : alice attests with a wrong content_hash                    -> rejected.
-  double        : alice attests its comment twice           -> first applied, second rejected.
+  double        : alice attests its comment twice, same hash        -> both applied (re-attestable).
   bad-signer    : alice's attestation signed by bob's posting key        -> auth_failed.
   mid-batch     : a gate registers, posts and is attested within ONE multi-block batch
                   (the context given a batching stage, as a replay would) -> indexed and
@@ -26,6 +26,23 @@ Scenarios (all comments posted by the registered gate unless noted):
   unreg-gate    : attest a marked comment from an UNregistered account      -> rejected
                   (never indexed -> the registry filter working).
   self-auth     : register_gate for another account, wrong signer          -> auth_failed.
+
+Per-version scenarios (a gate edit = another comment_operation for the same permlink):
+  edit-reattest : gate edits an attested comment -> not current; alice attests the new hash
+                  -> current again, attested_block advanced.
+  edit-stale    : gate edits, nobody re-attests -> stays attested, not current; alice
+                  attesting the OLD hash -> rejected (content_hash mismatch).
+  edit-unmark   : the edit drops the marker -> not current; alice can still attest it (the
+                  attester is fixed by the first version).
+  reattest      : alice attests the current hash again (new nonce) -> applied, no change.
+  retract       : alice retracts its post -> retracted_block; bob retracting alice's,
+                  retracting an unknown post -> rejected; signed by bob's key -> auth_failed.
+  delete        : gate deletes an attested reply -> deleted_block, row kept; the gate
+                  re-posts the permlink -> deleted_block cleared, not current.
+  batch-edit    : in ONE batched range alice attests, then the gate edits, then alice
+                  re-sends the old hash -> the first attest applies (it named the version
+                  current at its block), the second is rejected; a retract_post sent BEFORE
+                  its comment exists is rejected although the range indexes the comment.
 
 register_account (a lite_account op) needs no L2 signature; register_gate/attest_post
 (lite_posts ops) are signed over the framework digest (hive.l2_transaction_digest), so
@@ -42,6 +59,7 @@ from pathlib import Path
 
 import test_tools as tt
 from schemas.operations.custom_json_operation import CustomJsonOperation
+from schemas.operations.delete_comment_operation import DeleteCommentOperation
 from sqlalchemy.sql import text
 
 from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
@@ -140,6 +158,10 @@ def register_gate_op(account: str) -> dict:
     return {"method": "register_gate", "args": {"account": account}}
 
 
+def retract_op(author: str, l1_author: str, permlink: str) -> dict:
+    return {"method": "retract_post", "args": {"author": author, "l1_author": l1_author, "permlink": permlink}}
+
+
 def attest_op(author: str, l1_author: str, permlink: str, content_hash_hex: str) -> dict:
     return {"method": "attest_post",
             "args": {"author": author, "l1_author": l1_author, "permlink": permlink,
@@ -187,6 +209,31 @@ def attested_did(session, l1_author: str, permlink: str):
     ).scalar()
 
 
+def bridge_row(session, l1_author: str, permlink: str):
+    """The bridge_posts row (hashes hex-encoded), or None if not indexed."""
+    return session.execute(
+        text("SELECT encode(current_hash, 'hex') AS current_hash, encode(attested_hash, 'hex') AS attested_hash, "
+             "attested_block, deleted_block, retracted_block "
+             "FROM lite_posts.bridge_posts WHERE l1_author=:a AND permlink=:p"),
+        {"a": l1_author, "p": permlink},
+    ).mappings().one_or_none()
+
+
+def attested_row(session, l1_author: str, permlink: str):
+    """The attested_posts row hivemind reads, or None."""
+    return session.execute(
+        text("SELECT lite_author_did, attested_block, is_current, retracted_block, deleted_block "
+             "FROM lite_posts.attested_posts WHERE l1_author=:a AND permlink=:p"),
+        {"a": l1_author, "p": permlink},
+    ).mappings().one_or_none()
+
+
+def receipt_errors(session, after_block: int) -> list[str]:
+    return [e for (e,) in session.execute(text(
+        "SELECT error FROM lite_posts.l2_receipts WHERE block_num > :b AND status = 'rejected' ORDER BY l1_op_id"),
+        {"b": after_block}).fetchall()]
+
+
 def receipt_counts(session, after_block: int) -> dict:
     rows = session.execute(text(
         "SELECT status, count(*) FROM lite_posts.l2_receipts WHERE block_num > :b GROUP BY status"),
@@ -214,7 +261,7 @@ def test_lite_posts_attestation(haf_node):
     gate_owner = tt.Account("gate1", secret="owner")
     gate_post = tt.Account("gate1", secret="posting")
     gate2_post = tt.Account("gate2", secret="posting")
-    gate3_post = tt.Account("gate3", secret="posting")   # phase 5: registers mid-batch
+    gate3_post = tt.Account("gate3", secret="posting")   # phase 6: registers mid-batch
     wallet.api.create_account_with_keys("initminer", "gate1", "{}",
                                         gate_owner.public_key, gate_owner.public_key,
                                         gate_post.public_key, gate_owner.public_key)
@@ -243,7 +290,7 @@ def test_lite_posts_attestation(haf_node):
 
     # ===================================================================== #
     # Phase 1: gate self-registration. A gate's comments are indexed only from the block
-    # AFTER its registration (phase 5 shows that holds within one batch too).
+    # AFTER its registration (phase 6 shows that holds within one batch too).
     # ===================================================================== #
     broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate1")],
                             future_iso(init_node), [gate_post.public_key]))
@@ -278,9 +325,10 @@ def test_lite_posts_attestation(haf_node):
     def marked_meta(attester: str) -> str:
         return json.dumps({LP: {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
 
-    def post_comment(author: str, permlink: str, meta: str) -> None:
+    def post_comment(author: str, permlink: str, meta: str, body: str = BODY) -> None:
         # cli_wallet (C++) path, so parent_author/etc. don't hit the strict Python schema.
-        wallet.api.post_comment(author, permlink, PARENT_A, PARENT_P, TITLE, BODY, meta)
+        # The same permlink again is an edit (a new version of the comment).
+        wallet.api.post_comment(author, permlink, PARENT_A, PARENT_P, TITLE, body, meta)
         init_node.wait_number_of_blocks(2)   # clear the per-author 3s reply interval
 
     post_comment("gate1", "p-happy", marked_meta("alice"))    # -> alice attests OK
@@ -307,7 +355,7 @@ def test_lite_posts_attestation(haf_node):
     assert attested_did(session, "gate1", "p-happy") is None
 
     # ===================================================================== #
-    # Phase 3: attestations (order within the block matters for p-double).
+    # Phase 3: attestations.
     # ===================================================================== #
     ch = content_hash(session, PARENT_A, PARENT_P, TITLE, BODY, TAGS)
     exp = future_iso(init_node)
@@ -316,13 +364,16 @@ def test_lite_posts_attestation(haf_node):
         broadcast(LP, signed_tx(session, sign, LP, [attest_op(author, l1_author, permlink, ch_hex)],
                                 exp, [key], nonce=nonce))
 
+    def retract(author: str, l1_author: str, permlink: str, key: str) -> None:
+        broadcast(LP, signed_tx(session, sign, LP, [retract_op(author, l1_author, permlink)], exp, [key]))
+
     attest("alice", "gate1", "p-happy", ch, alice_post.public_key)              # applied
     attest("bob", "gate1", "p-jump", ch, bob_post.public_key)              # rejected: attester mismatch
     attest("alice", "gate1", "p-hash", "00" * 32, alice_post.public_key)       # rejected: content_hash mismatch
     attest("alice", "gate1", "p-double", ch, alice_post.public_key)             # applied
-    # second attest of p-double: a nonce makes it a DISTINCT L2 tx (passes framework dedup)
-    # so it reaches -- and is rejected by -- the "already attested" guard, not dedup.
-    attest("alice", "gate1", "p-double", ch, alice_post.public_key, nonce="retry")  # rejected: already attested
+    # second attest of p-double: a nonce makes it a DISTINCT L2 tx (passes framework dedup);
+    # attesting the current version again is applied (attestation is per version).
+    attest("alice", "gate1", "p-double", ch, alice_post.public_key, nonce="retry")  # applied
     attest("alice", "gate1", "p-nomark", ch, alice_post.public_key)            # rejected: not a bridge comment
     attest("alice", "gate2", "p-unreg", ch, alice_post.public_key)             # rejected: gate2 not indexed
     attest("alice", "gate1", "p-badsig", ch, bob_post.public_key)              # auth_failed: not alice's key
@@ -340,10 +391,10 @@ def test_lite_posts_attestation(haf_node):
     assert attested_did(session, "gate1", "p-hash") is None      # content mismatch
     assert attested_did(session, "gate1", "p-badsig") is None    # wrong signer
 
-    # receipts for phase 3: 2 applied (p-happy, p-double#1); p-badsig fails authority; the rest rejected.
+    # receipts for phase 3: 3 applied (p-happy, p-double x2); p-badsig fails authority; the rest rejected.
     c = receipt_counts(session, h2)
-    assert c.get("applied", 0) == 2, c
-    assert c.get("rejected", 0) == 5, c   # jump, hash, double#2, nomark, unreg
+    assert c.get("applied", 0) == 3, c
+    assert c.get("rejected", 0) == 4, c   # jump, hash, nomark, unreg
     assert c.get("auth_failed", 0) == 1, c   # badsig
 
     # ===================================================================== #
@@ -394,12 +445,110 @@ def test_lite_posts_attestation(haf_node):
     assert native["realuser/re-1"]["author"] == "realuser"
 
     # ===================================================================== #
-    # Phase 5: determinism across batch sizes. A gate registers, posts a marked comment
+    # Phase 5: per-version attestation, block by block. Every later comment_operation the
+    # gate sends for an indexed permlink is a new version: the attestation stops being
+    # current until alice attests that version.
+    # ===================================================================== #
+    BODY2 = "b2"
+    ch2 = content_hash(session, PARENT_A, PARENT_P, TITLE, BODY2, TAGS)
+    assert ch2 != ch
+
+    def drive() -> int:
+        init_node.wait_number_of_blocks(3)
+        h = init_node.get_last_block_number()
+        haf_node.wait_for_block_with_number(h)
+        drive_to_head(haf_node, h)
+        return h
+
+    def delete_comment(author: str, permlink: str) -> None:
+        wallet.send([DeleteCommentOperation(author=author, permlink=permlink)], broadcast=True, blocking=True)
+
+    # 5a: the new comments, then alice attests the version-1 hash (same content as phase 2)
+    for pl in ("p-edit", "p-stale", "p-unmark", "p-retract", "p-retract2", "p-delete"):
+        post_comment("gate1", pl, marked_meta("alice"))
+    h5a = drive()
+    exp = future_iso(init_node)
+    for pl in ("p-edit", "p-stale", "p-unmark", "p-delete"):
+        attest("alice", "gate1", pl, ch, alice_post.public_key)
+    happy_block = attested_row(session, "gate1", "p-happy")["attested_block"]
+    attest("alice", "gate1", "p-happy", ch, alice_post.public_key, nonce="again")   # reattest-current
+    h5b = drive()
+
+    for pl in ("p-edit", "p-stale", "p-unmark", "p-delete", "p-happy"):
+        assert attested_row(session, "gate1", pl)["is_current"] is True, pl
+    happy = bridge_row(session, "gate1", "p-happy")
+    assert happy["attested_block"] > happy_block, (happy, happy_block)
+    assert happy["current_hash"] == happy["attested_hash"] == ch, happy
+    edit_block = attested_row(session, "gate1", "p-edit")["attested_block"]
+    c = receipt_counts(session, h5a)
+    assert c == {"applied": 5}, c
+
+    # 5b: gate edits (marker kept / dropped), deletes, and retract_posts
+    post_comment("gate1", "p-edit", marked_meta("alice"), body=BODY2)
+    post_comment("gate1", "p-stale", marked_meta("alice"), body=BODY2)
+    post_comment("gate1", "p-unmark", json.dumps({"tags": TAGS}), body=BODY2)
+    delete_comment("gate1", "p-delete")
+    retract("alice", "gate1", "p-retract", alice_post.public_key)     # applied
+    retract("bob", "gate1", "p-retract2", bob_post.public_key)        # rejected: alice is the attester
+    retract("alice", "gate1", "p-nosuch", alice_post.public_key)      # rejected: unknown post
+    retract("alice", "gate1", "p-retract2", bob_post.public_key)      # auth_failed: not alice's key
+    h5c = drive()
+
+    for pl in ("p-edit", "p-stale", "p-unmark"):
+        row = attested_row(session, "gate1", pl)
+        assert row["lite_author_did"] == "did:lite:alice" and row["is_current"] is False, (pl, row)
+        assert bridge_row(session, "gate1", pl)["current_hash"] == ch2, pl
+    deleted = attested_row(session, "gate1", "p-delete")
+    assert deleted["deleted_block"] is not None and deleted["is_current"] is True, deleted
+    assert bridge_row(session, "gate1", "p-retract")["retracted_block"] is not None
+    assert bridge_row(session, "gate1", "p-retract2")["retracted_block"] is None
+    assert not bridge_indexed(session, "gate1", "p-nosuch")
+    c = receipt_counts(session, h5b)
+    assert c == {"applied": 1, "rejected": 2, "auth_failed": 1}, c
+    errors = receipt_errors(session, h5b)
+    assert any("attester mismatch" in e for e in errors) and any("no disavowed" in e for e in errors), errors
+
+    # 5c: re-attest the edits (the stale hash fails), and the gate re-posts the deleted permlink
+    attest("alice", "gate1", "p-edit", ch2, alice_post.public_key)                  # applied
+    attest("alice", "gate1", "p-stale", ch, alice_post.public_key, nonce="stale")   # rejected: old version
+    attest("alice", "gate1", "p-unmark", ch2, alice_post.public_key)                # applied
+    post_comment("gate1", "p-delete", marked_meta("alice"), body=BODY2)
+    h5 = drive()
+
+    edited = attested_row(session, "gate1", "p-edit")
+    assert edited["is_current"] is True and edited["attested_block"] > edit_block, (edited, edit_block)
+    assert attested_row(session, "gate1", "p-stale")["is_current"] is False
+    assert attested_row(session, "gate1", "p-unmark")["is_current"] is True
+    reposted = attested_row(session, "gate1", "p-delete")
+    assert reposted["deleted_block"] is None and reposted["is_current"] is False, reposted
+    c = receipt_counts(session, h5c)
+    assert c == {"applied": 2, "rejected": 1}, c
+    errors = receipt_errors(session, h5c)
+    assert len(errors) == 1 and "content_hash mismatch" in errors[0], errors
+
+    # the wrapper renders a non-current version as plain gate content, a current one as alice's
+    raw = {"gate1/p-stale": {"author": "gate1", "permlink": "p-stale", "body": BODY2,
+                             "url": "/test/@gate1/p-stale", "replies": []},
+           "gate1/p-edit": {"author": "gate1", "permlink": "p-edit", "body": BODY2,
+                            "url": "/test/@gate1/p-edit", "replies": []}}
+    subprocess.run(["psql", haf_node.database_url, "-v", "ON_ERROR_STOP=on", "-c",
+                    "CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_discussion(_p jsonb) "
+                    "RETURNS jsonb LANGUAGE sql STABLE AS $f$ SELECT $j$" + json.dumps(raw) + "$j$::jsonb $f$;"],
+                   check=True)
+    native = wrapper(True)
+    assert native["gate1/p-stale"] == raw["gate1/p-stale"], native
+    assert native["did:lite:alice/p-edit"]["author"] == "did:lite:alice", native
+
+    # ===================================================================== #
+    # Phase 6: determinism across batch sizes. A gate registers, posts a marked comment
     # and the lite account attests it, all BEFORE lite_posts processes any of those
     # blocks -- and the context is given a batching stage (as a replay deployment would),
     # so they land in ONE multi-block range. Block-by-block processing (phases 1-3) indexes
     # the comment because the gate is registered by then; a range-wide index pass that
     # runs before the range's ops would miss it. The app must behave identically.
+    # Likewise for versions: that pass also sees an edit made AFTER an attest in the range,
+    # and a comment posted AFTER a retract_post of it; both ops must still be judged
+    # against the comment as it was at their own block.
     # ===================================================================== #
     wallet.api.import_key(gate3_post.private_key)
     broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate3")],
@@ -407,26 +556,33 @@ def test_lite_posts_attestation(haf_node):
     init_node.wait_number_of_blocks(1)                       # comment strictly after the registration block
     post_comment("gate3", "p-batch", marked_meta("alice"))   # same content as phase 2 -> same hash
     attest("alice", "gate3", "p-batch", ch, alice_post.public_key)
+    retract("alice", "gate1", "p-batch-late", alice_post.public_key)   # rejected: not posted yet
+    post_comment("gate1", "p-batch-edit", marked_meta("alice"))
+    attest("alice", "gate1", "p-batch-edit", ch, alice_post.public_key)                 # applied: v1 current
+    init_node.wait_number_of_blocks(1)                       # the edit strictly after the attest's block
+    post_comment("gate1", "p-batch-edit", marked_meta("alice"), body=BODY2)
+    attest("alice", "gate1", "p-batch-edit", ch, alice_post.public_key, nonce="stale")  # rejected: v2 current
+    post_comment("gate1", "p-batch-late", marked_meta("alice"))
     init_node.wait_number_of_blocks(1)
-    h5 = init_node.get_last_block_number()
-    assert h5 - h3 >= 4, (h3, h5)
+    h6 = init_node.get_last_block_number()
+    assert h6 - h5 >= 4, (h5, h6)
 
     # a batching stage processes irreversible blocks only: wait until HAF has them
-    init_node.wait_for_irreversible_block(h5)
-    haf_node.wait_for_block_with_number(h5)
-    tt.logger.info(f"phase 5: waiting for HAF irreversible >= {h5}")
+    init_node.wait_for_irreversible_block(h6)
+    haf_node.wait_for_block_with_number(h6)
+    tt.logger.info(f"phase 6: waiting for HAF irreversible >= {h6}")
     for _ in range(120):
-        if (session.execute(text("SELECT hive.app_get_irreversible_block()")).scalar() or 0) >= h5:
+        if (session.execute(text("SELECT hive.app_get_irreversible_block()")).scalar() or 0) >= h6:
             break
         time.sleep(1)
     else:
-        raise AssertionError("HAF irreversible block did not reach h5")
+        raise AssertionError("HAF irreversible block did not reach h6")
 
-    # dependencies first (block by block, as before); lite_posts itself is still at h3
-    _run_loop(haf_node.database_url, "l2", h5)
-    _run_loop(haf_node.database_url, LA_SCHEMA, h5)
-    assert session.execute(text("SELECT hive.app_get_current_block_num(:c)"), {"c": LP_SCHEMA}).scalar() == h3
-    # give lite_posts a batching stage that kicks in 2+ blocks behind: [h3+1 .. h5] becomes
+    # dependencies first (block by block, as before); lite_posts itself is still at h5
+    _run_loop(haf_node.database_url, "l2", h6)
+    _run_loop(haf_node.database_url, LA_SCHEMA, h6)
+    assert session.execute(text("SELECT hive.app_get_current_block_num(:c)"), {"c": LP_SCHEMA}).scalar() == h5
+    # give lite_posts a batching stage that kicks in 2+ blocks behind: [h5+1 .. h6] becomes
     # one range (the app ships without stages today, i.e. one block per range)
     session.execute(text("""
         UPDATE hafd.contexts
@@ -434,17 +590,25 @@ def test_lite_posts_attestation(haf_node):
                            hafd.live_stage()]::hafd.application_stages
         WHERE name = :c"""), {"c": LP_SCHEMA})
     session.commit()
-    _run_loop(haf_node.database_url, LP_SCHEMA, h5)
+    _run_loop(haf_node.database_url, LP_SCHEMA, h6)
 
     # it really ran as a batch (HAF logs the stage switch) ...
     stages_used = session.execute(text(
         "SELECT array_agg(application_stage::text) FROM hafd.contexts_log "
         "WHERE context_name = :c AND event_type = 'STATE_CHANGED' AND application_block >= :b"),
-        {"c": LP_SCHEMA, "b": h3}).scalar() or []
+        {"c": LP_SCHEMA, "b": h5}).scalar() or []
     assert "MASSIVE_PROCESSING" in stages_used, stages_used
     # ... and the outcome equals block-by-block processing: indexed + attested
     assert gate_registered(session, "gate3")
     assert bridge_indexed(session, "gate3", "p-batch")
     assert attested_did(session, "gate3", "p-batch") == "did:lite:alice"
-    c = receipt_counts(session, h3)
-    assert c.get("applied", 0) == 2 and c.get("rejected", 0) == 0, c   # register_gate + attest
+    batch_edit = bridge_row(session, "gate1", "p-batch-edit")
+    assert batch_edit["attested_hash"] == ch and batch_edit["current_hash"] == ch2, batch_edit
+    assert attested_row(session, "gate1", "p-batch-edit")["is_current"] is False
+    assert bridge_row(session, "gate1", "p-batch-late")["retracted_block"] is None
+    c = receipt_counts(session, h5)
+    # register_gate + both v1 attests; the stale attest + the early retract
+    assert c == {"applied": 3, "rejected": 2}, c
+    errors = receipt_errors(session, h5)
+    assert len(errors) == 2 and any("content_hash mismatch" in e for e in errors) \
+        and any("retract_post: no disavowed" in e for e in errors), errors
