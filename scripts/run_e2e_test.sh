@@ -25,6 +25,10 @@ LITE_POSTS_DIR="${LITE_POSTS_DIR:-$(cd "${SCRIPTPATH}/.." && pwd)}"
 : "${LITE_ACCOUNT_DIR:?set LITE_ACCOUNT_DIR to a lite_account checkout}"
 
 CONTAINER="${CONTAINER_NAME:-lite-posts-e2e-$$}"
+# What the image carries: the checkout is mounted read-only under another owner, so git in
+# the container may refuse it ("dubious ownership") and install_app.sh would record "unknown".
+LITE_POSTS_VERSION="${LITE_POSTS_VERSION:-$(git -C "$LITE_POSTS_DIR" rev-parse HEAD 2>/dev/null || true)}"
+export LITE_POSTS_VERSION
 
 cleanup() { [ -n "${KEEP_CONTAINER:-}" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -33,6 +37,7 @@ echo "Starting testnet HAF container ($HAF_TESTNET_IMAGE) as $CONTAINER ..."
 docker run -d --name "$CONTAINER" \
   -e LITE_ACCOUNT_APP_ID \
   -e LITE_POSTS_APP_ID \
+  -e LITE_POSTS_VERSION \
   -e L2_FRAMEWORK_DIR=/l2_framework \
   -e LITE_ACCOUNT_DIR=/lite_account \
   -e LITE_POSTS_DIR=/lite_posts \

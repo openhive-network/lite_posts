@@ -1,9 +1,25 @@
 #!/bin/sh
 
-GIT_COMMIT_SHA=$(git -C "$(git rev-parse --show-superproject-working-tree --show-toplevel | head -1)" rev-parse HEAD || true)
+GIT_DIR_TOP=$(git rev-parse --show-superproject-working-tree --show-toplevel | head -1)
+GIT_COMMIT_SHA=$(git -C "$GIT_DIR_TOP" rev-parse HEAD || true)
 if [ -z "$GIT_COMMIT_SHA" ]; then
   GIT_COMMIT_SHA="[unknown]"
 fi
+
+# CI checks out a detached HEAD: fall back to the ref CI names
+GIT_CURRENT_BRANCH=$(git -C "$GIT_DIR_TOP" branch --show-current || true)
+GIT_CURRENT_BRANCH=${GIT_CURRENT_BRANCH:-${CI_COMMIT_REF_NAME:-[unknown]}}
+
+GIT_LAST_LOG_MESSAGE=$(git -C "$GIT_DIR_TOP" log --pretty=%B -1 || true)
+GIT_LAST_LOG_MESSAGE=${GIT_LAST_LOG_MESSAGE:-[unknown]}
+
+GIT_LAST_COMMITTER=$(git -C "$GIT_DIR_TOP" log --pretty="%an <%ae>" -1 || true)
+GIT_LAST_COMMITTER=${GIT_LAST_COMMITTER:-[unknown]}
+
+GIT_LAST_COMMIT_DATE=$(git -C "$GIT_DIR_TOP" log --pretty="%ad" -1 || true)
+GIT_LAST_COMMIT_DATE=${GIT_LAST_COMMIT_DATE:-[unknown]}
+
+BUILD_TIME=$(date -uIseconds)
 
 print_help () {
 cat <<-EOF
@@ -72,10 +88,26 @@ echo "Building lite-posts..."
 docker build \
   --cache-from "${REGISTRY}:develop" \
   --build-arg BUILDKIT_INLINE_CACHE=1 \
+  --build-arg BUILD_TIME="$BUILD_TIME" \
+  --build-arg GIT_COMMIT_SHA="$GIT_COMMIT_SHA" \
+  --build-arg GIT_CURRENT_BRANCH="$GIT_CURRENT_BRANCH" \
+  --build-arg GIT_LAST_LOG_MESSAGE="$GIT_LAST_LOG_MESSAGE" \
+  --build-arg GIT_LAST_COMMITTER="$GIT_LAST_COMMITTER" \
+  --build-arg GIT_LAST_COMMIT_DATE="$GIT_LAST_COMMIT_DATE" \
   -t "${REGISTRY}:${TAG}" \
   "${SCRIPTPATH}/.."
 
 echo "Built lite-posts image tag ${TAG}"
+
+# install_app.sh reports LITE_POSTS_VERSION as lite.get_info's version; an image built
+# without the commit would answer "unknown", so refuse to push it
+IMAGE_REVISION=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${REGISTRY}:${TAG}")
+IMAGE_VERSION=$(docker image inspect --format '{{ join .Config.Env "\n" }}' "${REGISTRY}:${TAG}" | sed -n 's/^LITE_POSTS_VERSION=//p')
+echo "Image revision label: '${IMAGE_REVISION}', LITE_POSTS_VERSION: '${IMAGE_VERSION}'"
+if [ -z "$IMAGE_REVISION" ] || [ -z "$IMAGE_VERSION" ]; then
+  echo "ERROR: the image lacks its commit (org.opencontainers.image.revision / LITE_POSTS_VERSION)" >&2
+  exit 1
+fi
 
 if [ -n "${PUSH:-}" ]; then
   docker push "${REGISTRY}:${TAG}"

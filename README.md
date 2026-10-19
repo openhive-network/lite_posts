@@ -144,8 +144,9 @@ For the named-parameter (object) form — positional and `call` forms pass throu
  "apps": {"posts": "<custom_json id>"}, "methods": ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts"]}
 ```
 
-`version` is what `install_app.sh` recorded (`LITE_POSTS_VERSION`, set in the image from the
-build commit, else `git rev-parse --short HEAD`, else `unknown`).
+`version` is the image's commit, i.e. its tag: the 8-char short sha `install_app.sh` recorded
+(`LITE_POSTS_VERSION`, set in the image from the build commit by `scripts/build_images.sh` and
+cut to 8 chars; outside the image `git rev-parse --short=8 HEAD`, else `unknown`).
 
 ### Switches and grants
 
