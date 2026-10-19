@@ -44,6 +44,12 @@ Per-version scenarios (a gate edit = another comment_operation for the same perm
                   current at its block), the second is rejected; a retract_post sent BEFORE
                   its comment exists is rejected although the range indexes the comment.
 
+Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemind_endpoints):
+  lite_posts.intercept returns NULL for what it does not serve, renders bridge.* /
+  condenser_api.* in compat mode (attribution header) and lite.* in native mode (DIDs),
+  translates DID inputs, answers lite.get_info; install_app.sh --hivemind-role grants it and
+  turns hivemind.lite_intercept on.
+
 register_account (a lite_account op) needs no L2 signature; register_gate/attest_post
 (lite_posts ops) are signed over the framework digest (hive.l2_transaction_digest), so
 signer and verifier agree on chain_id by construction.
@@ -57,9 +63,11 @@ import tempfile
 import time
 from pathlib import Path
 
+import pytest
 import test_tools as tt
 from schemas.operations.custom_json_operation import CustomJsonOperation
 from schemas.operations.delete_comment_operation import DeleteCommentOperation
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import text
 
 from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
@@ -242,6 +250,181 @@ def receipt_counts(session, after_block: int) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# hivemind serving seam (db/hivemind_wrapper.sql) against a stubbed hivemind
+# --------------------------------------------------------------------------- #
+# No synced hivemind here: the hivemind_endpoints functions the wrappers call return canned
+# posts from a table, with the stock argument validation the wrappers rely on, and the
+# hivemind_postgrest_utilities error helpers raise hivemind's JSON-RPC error shape.
+HIVEMIND_STUB_SQL = r"""
+CREATE SCHEMA IF NOT EXISTS hivemind_postgrest_utilities;
+CREATE SCHEMA IF NOT EXISTS hivemind_endpoints;
+GRANT USAGE ON SCHEMA hivemind_postgrest_utilities, hivemind_endpoints TO PUBLIC;
+
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.raise_parameter_validation_exception(_m TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN RAISE EXCEPTION '%', jsonb_build_object('code', -32602, 'message', 'Assert Exception:' || _m); END $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.raise_method_not_found_exception(_m TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN RETURN hivemind_postgrest_utilities.raise_parameter_validation_exception('unknown method: ' || _m); END $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.raise_unexpected_keyword_exception(_m TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN RETURN hivemind_postgrest_utilities.raise_parameter_validation_exception(
+  'got an unexpected keyword argument ''' || _m || ''''); END $f$;
+
+-- canned hivemind content: `root` is the get_discussion it belongs to, `ranked` whether
+-- get_ranked_posts / get_account_posts list it (in `ord` order)
+CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_posts (
+  ord INT PRIMARY KEY, root TEXT NOT NULL, ranked BOOLEAN NOT NULL, post JSONB NOT NULL);
+GRANT SELECT ON hivemind_endpoints.stub_posts TO PUBLIC;
+
+-- the stock validation the wrappers rely on: positional args map onto the expected names,
+-- an unknown keyword is rejected, and account-position args must be L1 names (no DID)
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_validate(_params JSONB, _expected TEXT[])
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
+DECLARE __k TEXT;
+BEGIN
+  IF jsonb_typeof(_params) = 'array' THEN
+    SELECT jsonb_object_agg(_expected[i], _params->(i - 1)) INTO _params
+    FROM generate_series(1, jsonb_array_length(_params)) AS i;
+  END IF;
+  FOR __k IN SELECT jsonb_object_keys(_params) LOOP
+    IF NOT __k = ANY(_expected) THEN
+      PERFORM hivemind_postgrest_utilities.raise_unexpected_keyword_exception(__k);
+    END IF;
+  END LOOP;
+  FOREACH __k IN ARRAY ARRAY['author', 'start_author', 'account', 'observer'] LOOP
+    IF _params->>__k LIKE '%:%' THEN
+      PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception('invalid account char');
+    END IF;
+  END LOOP;
+  RETURN _params;
+END $f$;
+
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_ranked(_params JSONB, _account TEXT)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __start INT := 0;
+BEGIN
+  IF COALESCE(_params->>'start_author', '') <> '' THEN
+    SELECT ord INTO __start FROM hivemind_endpoints.stub_posts
+    WHERE post->>'author' = _params->>'start_author' AND post->>'permlink' = _params->>'start_permlink';
+    IF __start IS NULL THEN
+      PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception(
+        'Post ' || (_params->>'start_author') || '/' || (_params->>'start_permlink') || ' does not exist');
+    END IF;
+  END IF;
+  RETURN COALESCE((SELECT jsonb_agg(post ORDER BY ord) FROM hivemind_endpoints.stub_posts
+                   WHERE ranked AND ord > __start AND (_account IS NULL OR post->>'author' = _account)), '[]');
+END $f$;
+
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_post(_params JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __post JSONB;
+BEGIN
+  SELECT post INTO __post FROM hivemind_endpoints.stub_posts
+  WHERE post->>'author' = _params->>'author' AND post->>'permlink' = _params->>'permlink';
+  IF __post IS NULL THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception(
+      'Post ' || (_params->>'author') || '/' || (_params->>'permlink') || ' does not exist');
+  END IF;
+  RETURN __post;
+END $f$;
+
+CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_post(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+BEGIN
+  RETURN hivemind_endpoints.stub_post(hivemind_endpoints.stub_validate(_params, ARRAY['author', 'permlink', 'observer']));
+END $f$;
+
+CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_discussion(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, ARRAY['author', 'permlink', 'observer', 'muted_reasons_filter']);
+BEGIN
+  PERFORM hivemind_endpoints.stub_post(__p);
+  RETURN (SELECT jsonb_object_agg((post->>'author') || '/' || (post->>'permlink'), post)
+          FROM hivemind_endpoints.stub_posts WHERE root = (__p->>'author') || '/' || (__p->>'permlink'));
+END $f$;
+
+CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_ranked_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+BEGIN
+  RETURN hivemind_endpoints.stub_ranked(hivemind_endpoints.stub_validate(_params,
+    ARRAY['sort', 'start_author', 'start_permlink', 'limit', 'tag', 'observer', 'muted_reasons_filter', 'truncate_body']), NULL);
+END $f$;
+
+CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_account_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
+  ARRAY['sort', 'account', 'start_author', 'start_permlink', 'limit', 'observer', 'truncate_body', 'include_own', 'community']);
+BEGIN
+  RETURN hivemind_endpoints.stub_ranked(__p, __p->>'account');
+END $f$;
+
+-- condenser objects carry no `stats`; replies are the direct children
+CREATE OR REPLACE FUNCTION hivemind_endpoints.condenser_api_get_content(_params JSONB, _get_replies BOOLEAN, _content_additions BOOLEAN)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, ARRAY['author', 'permlink', 'observer']);
+BEGIN
+  IF _content_additions IS NOT TRUE THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception('condenser_api must pass _content_additions');
+  END IF;
+  IF _get_replies THEN
+    RETURN COALESCE((SELECT jsonb_agg(post - 'stats' ORDER BY ord) FROM hivemind_endpoints.stub_posts
+                     WHERE post->>'parent_author' = __p->>'author' AND post->>'parent_permlink' = __p->>'permlink'), '[]');
+  END IF;
+  RETURN hivemind_endpoints.stub_post(__p) - 'stats';
+END $f$;
+"""
+HIVEMIND_ROLE = "lite_posts_hm_test"
+
+
+def install_hivemind_stub(url: str) -> None:
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-q", "-f", "-"],
+                   input=HIVEMIND_STUB_SQL, text=True, check=True)
+
+
+def set_stub_posts(session, rows: list[tuple[str, bool, dict]]) -> None:
+    """Replace the canned hivemind posts: (get_discussion root, listed by ranked/account posts, post)."""
+    session.execute(text("TRUNCATE hivemind_endpoints.stub_posts"))
+    for ord_, (root, ranked, post) in enumerate(rows, start=1):
+        session.execute(text("INSERT INTO hivemind_endpoints.stub_posts VALUES (:o, :r, :k, CAST(:p AS jsonb))"),
+                        {"o": ord_, "r": root, "k": ranked, "p": json.dumps(post)})
+    session.commit()
+
+
+def stub_post(author: str, permlink: str, parent: str, body: str, gray: bool = False,
+              replies: tuple[str, ...] = ()) -> dict:
+    parent_author, parent_permlink = parent.split("/")
+    return {"author": author, "permlink": permlink, "parent_author": parent_author,
+            "parent_permlink": parent_permlink, "body": body, "url": f"/test/@{author}/{permlink}",
+            "author_reputation": 50, "stats": {"gray": gray, "hide": False}, "replies": list(replies)}
+
+
+def intercept(session, api: str, method: str, params) -> dict | list | None:
+    res = session.execute(text("SELECT lite_posts.intercept(:a, :m, CAST(:p AS jsonb))::text"),
+                          {"a": api, "m": method, "p": None if params is None else json.dumps(params)}).scalar()
+    return None if res is None else json.loads(res)
+
+
+def intercept_error(session, api: str, method: str, params) -> dict:
+    """The JSON-RPC error object the intercept raises (hivemind's home returns it as `error`)."""
+    with pytest.raises(DBAPIError) as err:
+        intercept(session, api, method, params)
+    session.rollback()   # the harness session autocommits; this only clears a failed transaction
+    return json.loads(err.value.orig.diag.message_primary)
+
+
+def stock(session, fn: str, params, *extra: bool):
+    """What the stubbed hivemind endpoint itself returns."""
+    args = "".join(f", {'true' if e else 'false'}" for e in extra)
+    return json.loads(session.execute(
+        text(f"SELECT hivemind_endpoints.{fn}(CAST(:p AS jsonb){args})::text"), {"p": json.dumps(params)}).scalar())
+
+
+def header(lite: str, gate: str, url: str) -> str:
+    return f"> Written by lite account **{lite}**, posted via **{gate}**. [View properly](https://hive.blog{url})\n\n"
+
+
+# --------------------------------------------------------------------------- #
 # test
 # --------------------------------------------------------------------------- #
 def test_lite_posts_attestation(haf_node):
@@ -398,51 +581,125 @@ def test_lite_posts_attestation(haf_node):
     assert c.get("auth_failed", 0) == 1, c   # badsig
 
     # ===================================================================== #
-    # Phase 4: the hivemind lite-aware wrapper (S3b) over the REAL attested row
-    # (gate1/p-happy -> did:lite:alice), with a STUBBED hivemind endpoint so we don't
-    # need a synced hivemind in this harness. Asserts compat down-render + native rewrite.
+    # Phase 4: the hivemind serving seam (lite_posts.intercept) over the REAL attested row
+    # (gate1/p-happy -> alice; gate1/p-jump indexed, never attested), with a STUBBED
+    # hivemind so we don't need a synced one in this harness.
     # ===================================================================== #
-    raw = {
-        # the attested lite comment (a reply), plus a normal L1 reply to it
-        "gate1/p-happy": {"author": "gate1", "permlink": "p-happy", "body": "orig body",
-                          "url": "/test/@gate1/p-happy", "author_reputation": 50, "depth": 1,
-                          "parent_author": "initminer", "parent_permlink": "base",
-                          "replies": ["realuser/re-1"]},
-        "realuser/re-1": {"author": "realuser", "permlink": "re-1", "body": "nice",
-                          "url": "/test/@realuser/re-1", "author_reputation": 40, "depth": 2,
-                          "parent_author": "gate1", "parent_permlink": "p-happy", "replies": []},
-    }
-    # stub hivemind_endpoints.bridge_api_get_discussion to return the canned thread
-    subprocess.run(["psql", haf_node.database_url, "-v", "ON_ERROR_STOP=on", "-c",
-                    "CREATE SCHEMA IF NOT EXISTS hivemind_endpoints;"], check=True)
-    subprocess.run(["psql", haf_node.database_url, "-v", "ON_ERROR_STOP=on", "-c",
-                    "CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_discussion(_p jsonb) "
-                    "RETURNS jsonb LANGUAGE sql STABLE AS $f$ SELECT $j$" + json.dumps(raw) + "$j$::jsonb $f$;"],
-                   check=True)
-    subprocess.run([str(REPO_ROOT / "scripts" / "install_hivemind_wrapper.sh"),
-                    f"--postgres-url={haf_node.database_url}"], check=True)
+    url = haf_node.database_url
+    install_hivemind_stub(url)
+    happy = stub_post("gate1", "p-happy", "initminer/base", "orig body", gray=True,
+                      replies=("realuser/re-1", "gate1/p-jump"))
+    re1 = stub_post("realuser", "re-1", "gate1/p-happy", "nice")
+    jump = stub_post("gate1", "p-jump", "gate1/p-happy", "unattested", gray=True)
+    plain = stub_post("realuser", "plain", "initminer/base", "plain")
+    set_stub_posts(session, [("gate1/p-happy", True, happy), ("gate1/p-happy", True, re1),
+                             ("gate1/p-happy", True, jump), ("realuser/plain", False, plain)])
+    happy_header = header("alice", "gate1", happy["url"])
 
-    def wrapper(native: bool) -> dict:
-        # cast to text + json.loads so the result is a dict regardless of the driver's
-        # jsonb handling.
-        res = session.execute(
-            text("SELECT lite_posts.bridge_get_discussion('{}'::jsonb, :n)::text"), {"n": native}
-        ).scalar()
-        return json.loads(res)
+    # installer: --hivemind-role grants the seam and turns it on for the database
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-c", f"CREATE ROLE {HIVEMIND_ROLE} NOLOGIN"], check=True)
+    subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}",
+                    f"--app-id={LP}", f"--hivemind-role={HIVEMIND_ROLE}"], check=True)
+    fresh = subprocess.run(
+        ["psql", url, "-v", "ON_ERROR_STOP=on", "-qtA", "-c", f"""
+         SELECT current_setting('hivemind.lite_intercept', true);
+         SELECT setconfig::text FROM pg_db_role_setting
+           WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) AND setrole = 0;
+         SET ROLE {HIVEMIND_ROLE};
+         SELECT lite_posts.intercept('lite', 'get_post', '{{"author": "did:lite:alice", "permlink": "p-happy"}}')->>'author';
+         SELECT lite_posts.intercept('lite', 'get_info', '{{}}')->'apps'->>'posts';"""],
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    assert fresh[0] == "on", fresh
+    assert "hivemind.lite_intercept=on" in fresh[1], fresh
+    assert fresh[-2:] == ["did:lite:alice", LP], fresh   # the granted role can serve, as hivemind would
 
-    compat, native = wrapper(False), wrapper(True)
-    # compat (default): gate stays the apparent author (links keep working) + header injected
-    assert compat["gate1/p-happy"]["author"] == "gate1"
-    assert "lite account **alice**" in compat["gate1/p-happy"]["body"]
-    assert "orig body" in compat["gate1/p-happy"]["body"]
-    assert compat["realuser/re-1"]["parent_author"] == "gate1"          # child untouched in compat
-    # native (opt-in): rekeyed to the DID, DID author, reputation synthesized, and the
-    # normal child's parent_author rewritten to the DID; non-lite author left alone.
-    assert "did:lite:alice/p-happy" in native and "gate1/p-happy" not in native
-    assert native["did:lite:alice/p-happy"]["author"] == "did:lite:alice"
-    assert native["did:lite:alice/p-happy"]["author_reputation"] == 25
-    assert native["realuser/re-1"]["parent_author"] == "did:lite:alice"
-    assert native["realuser/re-1"]["author"] == "realuser"
+    # not ours -> NULL, hivemind runs its stock path
+    assert intercept(session, "bridge", "get_profile", {}) is None
+    assert intercept(session, "hive", "db_head_state", None) is None
+
+    # compat (bridge.*, condenser_api.*): header on the attested current post, nothing else changes
+    thread = {"author": "gate1", "permlink": "p-happy"}
+    compat = intercept(session, "bridge", "get_discussion", thread)
+    raw = stock(session, "bridge_api_get_discussion", thread)
+    assert compat.keys() == raw.keys() == {"gate1/p-happy", "realuser/re-1", "gate1/p-jump"}, compat
+    assert compat["gate1/p-happy"] == {**raw["gate1/p-happy"], "body": happy_header + "orig body"}, compat
+    assert compat["realuser/re-1"] == raw["realuser/re-1"] and compat["gate1/p-jump"] == raw["gate1/p-jump"]
+    assert intercept(session, "bridge", "get_post", thread) == {**happy, "body": happy_header + "orig body"}
+    ranked = intercept(session, "bridge", "get_ranked_posts", {"sort": "created"})
+    assert ranked == [{**happy, "body": happy_header + "orig body"}, re1, jump], ranked
+    by_account = intercept(session, "bridge", "get_account_posts", {"sort": "posts", "account": "gate1"})
+    assert by_account == [{**happy, "body": happy_header + "orig body"}, jump], by_account
+    condenser = {k: v for k, v in happy.items() if k != "stats"}
+    assert intercept(session, "condenser_api", "get_content", thread) == {**condenser, "body": happy_header + "orig body"}
+    base = {"author": "initminer", "permlink": "base"}
+    replies = intercept(session, "condenser_api", "get_content_replies", base)
+    assert replies == [{**condenser, "body": happy_header + "orig body"},
+                       {k: v for k, v in plain.items() if k != "stats"}], replies
+    # no attested post in the result -> hivemind's own JSONB, unchanged
+    for api, method, fn, params, extra in (
+            ("bridge", "get_discussion", "bridge_api_get_discussion", {"author": "realuser", "permlink": "plain"}, ()),
+            ("bridge", "get_post", "bridge_api_get_post", {"author": "gate1", "permlink": "p-jump"}, ()),
+            ("condenser_api", "get_content_replies", "condenser_api_get_content", thread, (True, True))):
+        assert session.execute(text(
+            f"SELECT lite_posts.intercept(:a, :m, CAST(:p AS jsonb))::text"
+            f" = hivemind_endpoints.{fn}(CAST(:p AS jsonb){''.join(', true' for _ in extra)})::text"),
+            {"a": api, "m": method, "p": json.dumps(params)}).scalar() is True, (api, method)
+
+    # native (lite.*): DIDs in author positions, reputation 25, not grayed, same shape otherwise
+    native = intercept(session, "lite", "get_discussion", thread)
+    assert native.keys() == {"did:lite:alice/p-happy", "realuser/re-1", "gate1/p-jump"}, native
+    assert native["did:lite:alice/p-happy"] == {**happy, "author": "did:lite:alice", "author_reputation": 25,
+                                                "stats": {"gray": False, "hide": False}}, native
+    assert native["realuser/re-1"] == {**re1, "parent_author": "did:lite:alice"}, native
+    assert native["gate1/p-jump"] == {**jump, "parent_author": "did:lite:alice"}, native   # still grayed: not attested
+    lite_happy = native["did:lite:alice/p-happy"]
+    assert intercept(session, "lite", "get_ranked_posts", {"sort": "created"}) == \
+        [lite_happy, native["realuser/re-1"], native["gate1/p-jump"]]
+    assert intercept(session, "lite", "get_account_posts", {"sort": "posts", "account": "gate1"}) == \
+        [lite_happy, native["gate1/p-jump"]]
+    assert intercept(session, "lite", "get_post", thread) == lite_happy
+    # a reply naming an attested post is rewritten too
+    set_stub_posts(session, [("gate1/p-jump", True, {**jump, "replies": ["gate1/p-happy"]}),
+                             ("gate1/p-jump", True, happy)])
+    rekeyed = intercept(session, "lite", "get_discussion", {"author": "gate1", "permlink": "p-jump"})
+    assert rekeyed["gate1/p-jump"]["replies"] == ["did:lite:alice/p-happy"], rekeyed
+    set_stub_posts(session, [("gate1/p-happy", True, happy), ("gate1/p-happy", True, re1),
+                             ("gate1/p-happy", True, jump), ("realuser/plain", False, plain)])
+
+    # DIDs on the way in (named parameters): author / start_author resolve to the gate's post
+    did_thread = {"author": "did:lite:alice", "permlink": "p-happy"}
+    assert intercept(session, "lite", "get_discussion", did_thread) == native
+    assert intercept(session, "bridge", "get_post", did_thread) == {**happy, "body": happy_header + "orig body"}
+    assert intercept(session, "condenser_api", "get_content", did_thread)["author"] == "gate1"
+    after_happy = {"start_author": "did:lite:alice", "start_permlink": "p-happy"}
+    # the page after the lite post: its parent is not in the result, so it stays the gate
+    assert intercept(session, "lite", "get_ranked_posts", {"sort": "created", **after_happy}) == [re1, jump]
+    assert intercept(session, "bridge", "get_account_posts",
+                     {"sort": "posts", "account": "gate1", **after_happy}) == [jump]
+    # an observer DID is no observer (the stub, like hivemind, rejects a DID as an account)
+    assert intercept(session, "lite", "get_post", {**thread, "observer": "did:lite:bob"}) == lite_happy
+    assert intercept_error(session, "lite", "get_post", {"author": "did:lite:alice", "permlink": "p-jump"}) == \
+        {"code": -32602, "message": "Assert Exception:lite post not found: did:lite:alice/p-jump"}
+    assert intercept_error(session, "bridge", "get_ranked_posts",
+                           {"sort": "created", "start_author": "did:lite:bob", "start_permlink": "p-happy"}) == \
+        {"code": -32602, "message": "Assert Exception:lite post not found: did:lite:bob/p-happy"}
+    assert intercept_error(session, "lite", "get_account_posts", {"sort": "posts", "account": "did:lite:alice"}) == \
+        {"code": -32602, "message": "Assert Exception:lite account blogs are not served yet"}
+    # the positional form reaches hivemind untouched
+    assert intercept_error(session, "bridge", "get_post", ["did:lite:alice", "p-happy"])["message"] == \
+        "Assert Exception:invalid account char"
+
+    # lite.get_info: the capability probe; any other lite.* method is hivemind's unknown method
+    info = intercept(session, "lite", "get_info", {})
+    assert info.keys() == {"version", "modes", "render_base", "apps", "methods"}, info
+    assert isinstance(info["version"], str) and info["version"], info
+    assert info["modes"] == ["compat", "native"] and info["render_base"] == "https://hive.blog", info
+    assert info["apps"] == {"posts": LP}, info
+    assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts"], info
+    assert intercept_error(session, "lite", "get_info", {"x": 1})["message"] == \
+        "Assert Exception:got an unexpected keyword argument 'x'"
+    assert intercept_error(session, "lite", "no_such_method", {}) == \
+        {"code": -32602, "message": "Assert Exception:unknown method: lite.no_such_method"}
 
     # ===================================================================== #
     # Phase 5: per-version attestation, block by block. Every later comment_operation the
@@ -526,18 +783,24 @@ def test_lite_posts_attestation(haf_node):
     errors = receipt_errors(session, h5c)
     assert len(errors) == 1 and "content_hash mismatch" in errors[0], errors
 
-    # the wrapper renders a non-current version as plain gate content, a current one as alice's
-    raw = {"gate1/p-stale": {"author": "gate1", "permlink": "p-stale", "body": BODY2,
-                             "url": "/test/@gate1/p-stale", "replies": []},
-           "gate1/p-edit": {"author": "gate1", "permlink": "p-edit", "body": BODY2,
-                            "url": "/test/@gate1/p-edit", "replies": []}}
-    subprocess.run(["psql", haf_node.database_url, "-v", "ON_ERROR_STOP=on", "-c",
-                    "CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_discussion(_p jsonb) "
-                    "RETURNS jsonb LANGUAGE sql STABLE AS $f$ SELECT $j$" + json.dumps(raw) + "$j$::jsonb $f$;"],
-                   check=True)
-    native = wrapper(True)
-    assert native["gate1/p-stale"] == raw["gate1/p-stale"], native
+    # the seam renders a non-current version as stock hivemind output in both modes, a
+    # current one as alice's
+    stale = stub_post("gate1", "p-stale", "initminer/base", BODY2, gray=True)
+    edit = stub_post("gate1", "p-edit", "gate1/p-stale", BODY2, gray=True)
+    set_stub_posts(session, [("gate1/p-stale", True, stale), ("gate1/p-stale", True, edit)])
+    stale_thread = {"author": "gate1", "permlink": "p-stale"}
+    native = intercept(session, "lite", "get_discussion", stale_thread)
+    assert native["gate1/p-stale"] == stale, native
     assert native["did:lite:alice/p-edit"]["author"] == "did:lite:alice", native
+    assert native["did:lite:alice/p-edit"]["parent_author"] == "gate1", native   # parent not current
+    compat = intercept(session, "bridge", "get_discussion", stale_thread)
+    assert compat["gate1/p-stale"] == stale, compat
+    assert compat["gate1/p-edit"]["body"] == header("alice", "gate1", edit["url"]) + BODY2, compat
+    assert intercept(session, "condenser_api", "get_content", stale_thread) == \
+        {k: v for k, v in stale.items() if k != "stats"}
+    # the stale version is no target for a DID input either
+    assert intercept_error(session, "lite", "get_post", {"author": "did:lite:alice", "permlink": "p-stale"})["message"] == \
+        "Assert Exception:lite post not found: did:lite:alice/p-stale"
 
     # ===================================================================== #
     # Phase 6: determinism across batch sizes. A gate registers, posts a marked comment
