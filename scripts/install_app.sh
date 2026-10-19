@@ -52,8 +52,12 @@ APP_ID=${APP_ID:-""}
 START_BLOCK=${START_BLOCK:-""}
 HIVEMIND_ROLE=${HIVEMIND_ROLE:-""}
 RENDER_BASE=${RENDER_BASE:-""}
-# reported by lite.get_info; the image sets it from the build's commit
-VERSION=${LITE_POSTS_VERSION:-$(git -C "$SRCPATH" rev-parse --short HEAD 2>/dev/null || echo unknown)}
+# reported by lite.get_info; the image sets it from the build's commit. A full sha is cut
+# to the 8 chars of the image tag, so get_info names the tag operators pin.
+VERSION=${LITE_POSTS_VERSION:-$(git -C "$SRCPATH" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}
+if [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]]; then
+  VERSION=${VERSION:0:8}
+fi
 SCHEMA="lite_posts"
 POSTGRES_APP_NAME=lite_posts_install
 
