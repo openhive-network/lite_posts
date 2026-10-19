@@ -36,8 +36,8 @@ run() {  # name command...
 
 step_install() {
     # The framework, then lite_account (the app's install needs schemas l2 and
-    # lite_account), as the e2e does. db/hivemind_wrapper.sql is not covered: it needs
-    # hivemind's hivemind_endpoints schema, which the image does not have.
+    # lite_account), as the e2e does. The app install includes the hivemind serving seam
+    # (db/hivemind_wrapper.sql), which must install without hivemind in the database.
     /l2_framework/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     /lite_account/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     scripts/install_app.sh "--postgres-url=$db_url" || return 1
@@ -47,6 +47,12 @@ step_install() {
         cat "$out/install-again.log"; echo "second install failed"; return 1; }
     grep -q 'already exists' "$out/install-again.log" || {
         cat "$out/install-again.log"; echo "second install did not report the existing context"; return 1; }
+    # --hivemind-role naming a role this HAF does not have: a warning, not a failure.
+    scripts/install_app.sh "--postgres-url=$db_url" --hivemind-role=lite_posts_no_such_role \
+        > "$out/install-no-role.log" 2>&1 || {
+        cat "$out/install-no-role.log"; echo "install with a missing hivemind role failed"; return 1; }
+    grep -q 'role lite_posts_no_such_role does not exist' "$out/install-no-role.log" || {
+        cat "$out/install-no-role.log"; echo "install did not warn about the missing hivemind role"; return 1; }
 }
 
 step_e2e() {
