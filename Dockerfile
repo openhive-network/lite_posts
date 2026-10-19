@@ -38,6 +38,8 @@ LABEL io.hive.image.branch="$GIT_CURRENT_BRANCH"
 LABEL io.hive.image.commit.log_message="$GIT_LAST_LOG_MESSAGE"
 LABEL io.hive.image.commit.author="$GIT_LAST_COMMITTER"
 LABEL io.hive.image.commit.date="$GIT_LAST_COMMIT_DATE"
+# reported by lite.get_info (install_app.sh); the image has no git checkout
+ENV LITE_POSTS_VERSION="$GIT_COMMIT_SHA"
 
 USER root
 
@@ -51,7 +53,6 @@ USER haf_admin
 
 COPY scripts/install_app.sh /app/scripts/install_app.sh
 COPY scripts/process_blocks.sh /app/scripts/process_blocks.sh
-COPY scripts/install_hivemind_wrapper.sh /app/scripts/install_hivemind_wrapper.sh
 COPY db /app/db
 COPY docker/scripts/docker-entrypoint.sh /app/docker-entrypoint.sh
 

@@ -67,10 +67,11 @@ committed and visible.
 
 ```bash
 ./scripts/install_app.sh --postgres-url="postgresql://haf_admin@haf:5432/haf_block_log" \
-                         --hivemind-role=hivemind_user   # optional: grants SELECT on attested_posts
+                         --hivemind-role=hivemind_user   # optional: grants + turns on the hivemind serving seam
 # also: --app-id=NAME (custom_json id, e.g. lite_posts_test for a test namespace) and
 #       --start-block=NUMBER|head (first block to scan; only for a fresh deployment or a new
-#       namespace -- earlier blocks, and the gate comments in them, are never indexed)
+#       namespace -- earlier blocks, and the gate comments in them, are never indexed) and
+#       --render-base=URL (the attribution header's "view properly" base, see below)
 ```
 
 Then run the loop (the usual HAF app pattern):
@@ -79,30 +80,103 @@ Then run the loop (the usual HAF app pattern):
 CALL lite_posts.main('lite_posts');
 ```
 
-## hivemind integration
+## Hivemind serving seam
 
-`db/hivemind_wrapper.sql` provides `lite_posts.bridge_get_discussion(_params, _native)` — a
-**serving-time wrapper** over hivemind's own `hivemind_endpoints.bridge_api_get_discussion`
-that reads `lite_posts.attested_posts` and rewrites the returned JSONB. It makes **zero
-edits to hivemind's functions** (S3b); install it after both hivemind and lite_posts:
+`db/hivemind_wrapper.sql` (installed by `install_app.sh`) renders bridged lite posts through
+hivemind's own read API. It makes **zero edits to hivemind's functions**: each wrapper calls
+the stock `hivemind_endpoints.*` function and rewrites the returned JSONB from
+`lite_posts.attested_posts`.
 
-```bash
-./scripts/install_hivemind_wrapper.sh --postgres-url="postgresql://haf_admin@haf:5432/haf_block_log" \
-    --hivemind-role=hivemind_user \      # GRANT EXECUTE (for PostgREST)
-    --render-base=https://hive.blog      # optional: "view properly" link base (overridable per node)
+### The intercept
+
+`lite_posts.intercept(_api TEXT, _method TEXT, _params JSONB) RETURNS JSONB` is the single
+entry point hivemind's PostgREST dispatcher calls first, when its `hivemind.lite_intercept`
+GUC is `on`. It returns **NULL** for any `(api, method)` it does not handle — a `CASE` on the
+two text arguments, no table access — and hivemind then runs its stock path. Errors are
+raised through hivemind's own `hivemind_postgrest_utilities.raise_*` helpers, so
+`hivemind_endpoints.home` returns them as standard JSON-RPC error objects.
+
+| api | methods | mode |
+|---|---|---|
+| `bridge` | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` | compat |
+| `condenser_api` | `get_content`, `get_content_replies` | compat |
+| `lite` | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` — the parameters and response shape of the `bridge` method of the same name | native |
+| `lite` | `get_info` (params `{}`) | capability probe |
+| `lite` | anything else | hivemind's unknown-method error |
+
+The mode follows the api prefix only — no HTTP header and no extra parameter, since drone
+caches by method + params and hivemind rejects unknown keyword arguments. On a node that
+installs this, stock `bridge.*` / `condenser_api.*` calls are therefore rendered in compat mode.
+
+- **compat** — the apparent author stays the gate L1 account (links, routes and account
+  lookups keep working); `body` of an attested post gets the header
+  `> Written by lite account **<name>**, posted via **<gate>**. [View properly](<render_base><url>)`.
+  Nothing else changes.
+- **native** — `author` → `did:lite:<name>`; `parent_author` → the DID when the parent is
+  itself an attested post in the same result (the only place it can be known);
+  `author_reputation` → `25` (no L1 reputation backs a lite author); `stats.gray` → `false`
+  (a grayed gate does not gray its lite authors; `stats.hide` and community mutes stay as
+  hivemind computed them); `get_discussion` result keys and `replies` entries →
+  `did:lite:<name>/<permlink>`.
+
+Only a **current** attestation counts: a post the gate edited after the lite account
+attested is rendered as stock hivemind output in both modes. Each response costs one
+`attested_posts` join over the posts it contains; a response with no attested post is
+returned unchanged (the same JSONB value).
+
+### DIDs on the way in
+
+For the named-parameter (object) form — positional and `call` forms pass through untouched:
+
+- `author` (`get_post`, `get_discussion`, `get_content*`) and `start_author`
+  (`get_ranked_posts`, `get_account_posts`) of the form `did:lite:<name>` resolve, with
+  `permlink` / `start_permlink`, to the gate of the current attested post (index
+  `bridge_posts (attester, permlink)`); none → parameter-validation error
+  `lite post not found: did:lite:<name>/<permlink>`.
+- `account` (`get_account_posts`) as a DID → `lite account blogs are not served yet` (lite
+  profiles and blogs belong to the lite social app).
+- `observer` as a DID → `''` (lite users cannot be observers until lite social exists).
+
+### `lite.get_info`
+
+```json
+{"version": "<lite_posts commit>", "modes": ["compat", "native"], "render_base": "https://hive.blog",
+ "apps": {"posts": "<custom_json id>"}, "methods": ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts"]}
 ```
 
-Two modes:
-- **compat (default, `_native=false`)** — apparent author stays the gate L1 account (links,
-  routes and account lookups keep working); a short attribution header is injected into the
-  body. Complete, coherent threads; lite-unaware clients are unaffected.
-- **native (opt-in, `_native=true`)** — the attested author (and any attested parent / reply
-  reference / result-map key) becomes `did:lite:<name>`, with a neutral default
-  `author_reputation`. Same response shape otherwise; the caller must understand DIDs.
+`version` is what `install_app.sh` recorded (`LITE_POSTS_VERSION`, set in the image from the
+build commit, else `git rev-parse --short HEAD`, else `unknown`).
 
-To reach it from clients, expose the `lite_posts` schema to PostgREST (or route to it from
-hivemind's dispatcher). Design: `docs/investigations/2026-06-25-lite-accounts-hivemind-integration.md`
-and `2026-06-29-lite-account-posts-app-m2-spec.md` (haf repo).
+### Switches and grants
+
+- `install_app.sh --hivemind-role=NAME` grants `NAME` (hivemind's PostgREST role) `USAGE`
+  on schema `lite_posts`, `SELECT` on `attested_posts` and `app_config`, `EXECUTE` on the
+  intercept and its wrappers, and turns the seam on:
+  `ALTER DATABASE <db> SET hivemind.lite_intercept = 'on'`. A role that does not exist (a
+  HAF without hivemind) is skipped with a warning, and the seam stays off.
+- Off switch (hivemind untouched): `ALTER DATABASE <db> RESET hivemind.lite_intercept`.
+- `--render-base=URL` sets the database default of the `lite_posts.render_base` GUC
+  (unset: `https://hive.blog`).
+- Database-level GUCs reach a session only when it connects: pooled connections
+  (pgbouncer) pick a change up when they reconnect.
+
+hivemind's functions are resolved at call time (PL/pgSQL), so the install order of hivemind
+and lite_posts does not matter; only the grants need the role to exist.
+
+Until hivemind's dispatcher calls the intercept (hive/hivemind issue "PostgREST dispatch:
+optional lite_posts serving intercept"), it is reachable only by a direct SQL call, e.g.
+`SELECT lite_posts.intercept('lite', 'get_discussion', '{"author": "did:lite:alice", "permlink": "p"}')`.
+
+**Hivemind version.** The `hivemind_endpoints.*` signatures the wrappers call
+(`bridge_api_get_discussion|get_post|get_ranked_posts|get_account_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)`,
+`condenser_api_get_content(_params JSONB, _get_replies BOOLEAN, _content_additions BOOLEAN)`)
+and the `raise_*` helpers are hivemind internals, not a stable contract. They were checked
+against hivemind `7e9a4bb72d4d8da1018125e60411887c69a3764f` (develop, 2026-10-18), by reading
+the source; the CI test runs against a stub of them. Re-check them on every hivemind bump.
+
+Design: `docs/investigations/2026-06-25-lite-accounts-hivemind-integration.md`,
+`2026-06-29-lite-account-posts-app-m2-spec.md` and
+`2026-10-15-lite-accounts-implementation-plan.md` §2 (haf repo).
 
 ## Testing
 
@@ -115,7 +189,10 @@ path plus attester-mismatch, content-hash-mismatch, double-attest, non-disavowed
 unregistered-gate rejections, and the per-version cases: edit then re-attest, an edit nobody
 re-attests, a stale-hash re-attest, an edit that drops the marker, re-attesting the current
 version, `retract_post` (and its wrong-attester / unknown-post / wrong-signer rejections),
-and a gate delete followed by a re-post — block by block and in one batched range.
+and a gate delete followed by a re-post — block by block and in one batched range. The
+hivemind serving seam is checked against a stubbed `hivemind_endpoints` (no synced hivemind
+in CI): every intercepted method in both modes, DID input translation and its errors,
+`lite.get_info`, and `install_app.sh --hivemind-role` (grants + GUC, from a fresh connection).
 
 It needs a testnet HAF image carrying the l2 crypto C functions and checkouts of
 `l2_framework` + `lite_account`:

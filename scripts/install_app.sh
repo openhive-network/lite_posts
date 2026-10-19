@@ -12,6 +12,14 @@
 # defaults to `lite_posts` and can be overridden with --app-id so a test deployment uses
 # its own on-chain namespace (e.g. lite_posts_test) and the release never has to filter
 # test data out.
+#
+# It also installs the hivemind serving seam (db/hivemind_wrapper.sql: lite_posts.intercept
+# and the bridge/condenser/lite wrappers). No hivemind is needed at install time: hivemind's
+# functions are resolved when called. --hivemind-role grants hivemind's DB role what the
+# seam uses and turns the seam on for this database (ALTER DATABASE ... SET
+# hivemind.lite_intercept = 'on'; pooled connections pick that up only when they reconnect;
+# the off switch is ALTER DATABASE <db> RESET hivemind.lite_intercept). A role that does
+# not exist (a HAF without hivemind) is skipped with a warning.
 set -e
 set -o pipefail
 
@@ -28,7 +36,10 @@ print_help () {
     echo "                            use e.g. lite_posts_test to keep test traffic out of the release namespace"
     echo "  --start-block=NUMBER|head first block to scan (default: 1 = genesis). Blocks before it are"
     echo "                            never processed: only for a fresh deployment / new custom_json namespace"
-    echo "  --hivemind-role=NAME      Grant SELECT on lite_posts.attested_posts to this DB role"
+    echo "  --hivemind-role=NAME      Grant this DB role (hivemind's PostgREST role) the serving seam and"
+    echo "                            turn the seam on (hivemind.lite_intercept = on for this database)"
+    echo "  --render-base=URL         'View properly' link base of the attribution header (database"
+    echo "                            default of lite_posts.render_base; unset: https://hive.blog)"
     echo "  --help"
 }
 
@@ -40,6 +51,9 @@ IS_FORKING=${IS_FORKING:-"true"}
 APP_ID=${APP_ID:-""}
 START_BLOCK=${START_BLOCK:-""}
 HIVEMIND_ROLE=${HIVEMIND_ROLE:-""}
+RENDER_BASE=${RENDER_BASE:-""}
+# reported by lite.get_info; the image sets it from the build's commit
+VERSION=${LITE_POSTS_VERSION:-$(git -C "$SRCPATH" rev-parse --short HEAD 2>/dev/null || echo unknown)}
 SCHEMA="lite_posts"
 POSTGRES_APP_NAME=lite_posts_install
 
@@ -52,6 +66,7 @@ while [ $# -gt 0 ]; do
     --app-id=*)         APP_ID="${1#*=}" ;;
     --start-block=*)    START_BLOCK="${1#*=}" ;;
     --hivemind-role=*)  HIVEMIND_ROLE="${1#*=}" ;;
+    --render-base=*)    RENDER_BASE="${1#*=}" ;;
     --help)             print_help; exit 0 ;;
     *) echo "ERROR: '$1' is not a valid option"; print_help; exit 1 ;;
   esac
@@ -66,14 +81,15 @@ psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
 
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
-  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET SEARCH_PATH TO ${SCHEMA};" \
-  -f "$SRCPATH/db/lite_posts.sql"
+  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET custom.version = '$VERSION'; SET custom.hivemind_role = '$HIVEMIND_ROLE'; SET SEARCH_PATH TO ${SCHEMA};" \
+  -f "$SRCPATH/db/lite_posts.sql" \
+  -f "$SRCPATH/db/hivemind_wrapper.sql"
 
-if [ -n "$HIVEMIND_ROLE" ]; then
-  echo "Granting SELECT on ${SCHEMA}.attested_posts to '${HIVEMIND_ROLE}'..."
+if [ -n "$RENDER_BASE" ]; then
+  echo "Setting lite_posts.render_base = '${RENDER_BASE}' (database default)..."
+  DBNAME=$(psql "$POSTGRES_ACCESS" -tAc "SELECT current_database()")
   psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
-    -c "GRANT USAGE ON SCHEMA ${SCHEMA} TO ${HIVEMIND_ROLE};
-        GRANT SELECT ON ${SCHEMA}.attested_posts TO ${HIVEMIND_ROLE};"
+    -c "ALTER DATABASE \"${DBNAME}\" SET lite_posts.render_base = '${RENDER_BASE}';"
 fi
 
 echo "lite_posts installed."
