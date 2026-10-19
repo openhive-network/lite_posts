@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -692,7 +693,7 @@ def test_lite_posts_attestation(haf_node):
     # lite.get_info: the capability probe; any other lite.* method is hivemind's unknown method
     info = intercept(session, "lite", "get_info", {})
     assert info.keys() == {"version", "modes", "render_base", "apps", "methods"}, info
-    assert isinstance(info["version"], str) and info["version"], info
+    assert re.fullmatch(r"[0-9a-f]{7,8}", info["version"]), info
     assert info["modes"] == ["compat", "native"] and info["render_base"] == "https://hive.blog", info
     assert info["apps"] == {"posts": LP}, info
     assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts"], info
