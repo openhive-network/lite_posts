@@ -26,7 +26,7 @@ the exit code is the verdict.
 | Step | What |
 |---|---|
 | `static` | `shellcheck` on every `*.sh` (CI's `lint_bash_scripts`, but failing on findings); `sqlfluff lint` over `db/` and `tests/`, report-only as CI's `lint_sql_scripts` is (a skipped case names the count, `sql-lint.json` has the findings) |
-| `install` | the l2_framework and lite_account baked into the image (`/l2_framework/scripts/install_app.sh`, `/lite_account/scripts/install_app.sh`), then `scripts/install_app.sh`, into the image's HAF database; then the app once more: a reinstall (what a haf_api_node `up` does) must find the context and skip. `db/hivemind_wrapper.sql` is not covered: it needs hivemind's `hivemind_endpoints` schema, which the image does not have |
+| `install` | the l2_framework and lite_account baked into the image (`/l2_framework/scripts/install_app.sh`, `/lite_account/scripts/install_app.sh`), then `scripts/install_app.sh`, into the image's HAF database; then the app once more: a reinstall (what a haf_api_node `up` does) must find the context and skip. The app install includes the hivemind serving seam (`db/hivemind_wrapper.sql`), which must install without hivemind; a third run with `--hivemind-role` naming a missing role must warn, not fail |
 | `e2e` | `tests/integration/test_lite_posts.py` under HAF's test-tools harness, as `scripts/run_e2e_test.sh` runs it in CI (it spins its own hived testnet and database, installs the framework, lite_account and the app) → `e2e.xml` |
 
 | Slot | Steps | Time |

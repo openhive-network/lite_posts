@@ -182,6 +182,15 @@ $$;
 
 -- reverse lookup for the future lite "blog"/profile (post-v1); only attested rows.
 CREATE INDEX IF NOT EXISTS idx_bridge_posts_attester ON bridge_posts (attester) WHERE attested_block IS NOT NULL;
+-- did:lite:<name>/<permlink> -> the gate's post, for DID inputs of the hivemind serving seam
+-- (db/hivemind_wrapper.sql). Outside the install block so an existing deployment gets it.
+CREATE INDEX IF NOT EXISTS idx_bridge_posts_attester_permlink ON bridge_posts (attester, permlink);
+
+-- The installed lite_posts version (custom.version, set by install_app.sh), reported by
+-- lite.get_info; refreshed on every install, including over an existing context.
+INSERT INTO app_config (key, value)
+VALUES ('version', COALESCE(NULLIF(current_setting('custom.version', true), ''), 'unknown'))
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 
 -- ---------------------------------------------------------------------------
 -- The hivemind contract: a stable read view of validly-attested bridged comments.
