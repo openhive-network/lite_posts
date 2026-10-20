@@ -50,7 +50,8 @@ Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemin
   reputation mute), translates DID inputs, keeps a grayed gate's attested posts in
   get_ranked_posts sort=created (global, tag, community; limit and cursor), answers
   lite.get_info; serves a lite account's posts / comments / replies (lite.get_account_posts)
-  and profile (lite.get_profile, a gate's flagged as a gateway); install_app.sh
+  and profile (lite.get_profile, a gate's flagged as a gateway) without a plan that walks
+  hafd.blocks (EXPLAIN: every block-table scan carries an equality on num); install_app.sh
   --hivemind-role grants it and turns hivemind.lite_intercept on.
 
 register_account (a lite_account op) needs no L2 signature; register_gate/attest_post
@@ -549,6 +550,26 @@ def stock(session, fn: str, params, *extra: bool):
     args = "".join(f", {'true' if e else 'false'}" for e in extra)
     return json.loads(session.execute(
         text(f"SELECT hivemind_endpoints.{fn}(CAST(:p AS jsonb){args})::text"), {"p": json.dumps(params)}).scalar())
+
+
+def unbounded_block_scans(session, query: str, params: dict) -> list[dict]:
+    """The scans of HAF's block tables in the query's plan that carry no equality on `num`.
+
+    A join on a block view pushes no equality through the view's UNION, so its only condition
+    on hafd.blocks is the context bound (`num <= ...`): fine on a testnet, the whole table on
+    mainnet. The plan's shape shows it whatever the table size.
+    """
+    plan = session.execute(text(f"EXPLAIN (VERBOSE, FORMAT JSON) {query}"), params).scalar()
+    plan = json.loads(plan) if isinstance(plan, str) else plan
+    found, todo = [], [plan[0]["Plan"]]
+    while todo:
+        node = todo.pop()
+        todo.extend(node.get("Plans", []))
+        if node.get("Schema") == "hafd" and node.get("Relation Name") in ("blocks", "blocks_reversible"):
+            conds = " ".join(node.get(k, "") for k in ("Index Cond", "Recheck Cond", "Filter"))
+            if not re.search(r"\bnum = ", conds):
+                found.append({k: node.get(k) for k in ("Node Type", "Relation Name", "Index Cond", "Filter")})
+    return found
 
 
 def header(lite: str, gate: str, url: str) -> str:
@@ -1105,6 +1126,17 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert intercept(session, "lite", "get_profile", {"account": "realuser"}) == \
         stock(session, "bridge_api_get_profile", {"account": "realuser"})
     assert intercept(session, "bridge", "get_profile", {"account": "gate1"}) is None
+    # the profile and the account check of lite.get_account_posts read the block tables by
+    # point lookups only (on mainnet anything else walks all of hafd.blocks past the timeout)
+    for query, params in (
+        ("SELECT * FROM lite_posts.lite_profiles WHERE name = :n AND did = :d", {"n": "alice", "d": "did:lite:alice"}),
+        ("SELECT EXISTS (SELECT 1 FROM lite_posts.lite_profiles lp WHERE lp.name = :n)", {"n": "alice"}),
+    ):
+        assert unbounded_block_scans(session, query, params) == [], query
+    unbounded = unbounded_block_scans(session, f"SELECT b.created_at FROM {LA_SCHEMA}.lite_accounts la"
+                                      f" JOIN {LA_SCHEMA}.blocks_view b ON b.num = la.created_block"
+                                      " WHERE la.name = :n", {"n": "alice"})
+    assert any(u["Relation Name"] == "blocks" for u in unbounded), unbounded   # the guard sees the trap
 
     # ===================================================================== #
     # Phase 6: determinism across batch sizes. A gate registers, posts a marked comment
