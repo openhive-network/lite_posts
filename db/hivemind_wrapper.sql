@@ -364,12 +364,216 @@ BEGIN
 END
 $$;
 
+-- Per lite account, what lite.get_profile reports: the registration (lite_account's registry,
+-- block time from lite_account's own context, which has always processed that block), and
+-- over its current attested posts not deleted by the gate: their count, the gates that carry
+-- them, and the block time of the latest attestation. `id` is app-local: -1 minus the first
+-- 28 bits of md5(name), stable across installs and negative, so never a hivemind account id
+-- (two lite accounts may, rarely, share one). A view so hivemind's role needs no grant on
+-- lite_account or the HAF block tables.
+CREATE OR REPLACE VIEW lite_posts.lite_profiles AS
+  SELECT la.name,
+         'did:lite:' || la.name                                   AS did,
+         -1 - ('x' || substr(md5(la.name), 1, 7))::BIT(28)::INT   AS id,
+         rb.created_at,
+         ab.created_at                                            AS active_at,
+         s.post_count,
+         s.gates
+  FROM lite_account.lite_accounts la
+  JOIN lite_account.blocks_view rb ON rb.num = la.created_block
+  CROSS JOIN LATERAL (
+    SELECT count(*)::INT AS post_count,
+           max(ap.attested_block) AS last_block,
+           array_agg(DISTINCT ap.l1_author ORDER BY ap.l1_author) AS gates
+    FROM lite_posts.attested_posts ap
+    WHERE ap.lite_author = la.name AND ap.is_current AND ap.deleted_block IS NULL
+  ) s
+  LEFT JOIN lite_posts.blocks_view ab ON ab.num = s.last_block;
+
+-- Native mode: names every parent that is a current attested post by its DID. render_posts
+-- can know only the parents in the same result; a lite author's own listing names its
+-- parents whatever page they are on.
+CREATE OR REPLACE FUNCTION lite_posts.render_lite_parents(_posts JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __parents JSONB := lite_posts.attested_in((
+    SELECT jsonb_agg(jsonb_build_object('author', p.post->>'parent_author', 'permlink', p.post->>'parent_permlink'))
+    FROM jsonb_array_elements(_posts) AS p(post)));
+BEGIN
+  IF __parents IS NULL THEN
+    RETURN _posts;
+  END IF;
+  RETURN (SELECT jsonb_agg(CASE WHEN __parents ? ((p.post->>'parent_author') || '/' || (p.post->>'parent_permlink'))
+                                THEN jsonb_set(p.post, '{parent_author}', to_jsonb('did:lite:'
+                                       || (__parents->>((p.post->>'parent_author') || '/' || (p.post->>'parent_permlink')))))
+                                ELSE p.post END
+                           ORDER BY p.ord)
+          FROM jsonb_array_elements(_posts) WITH ORDINALITY AS p(post, ord));
+END
+$$;
+
+-- lite.get_account_posts for account = did:lite:<name> (named parameters only), over the lite
+-- author's current attested posts as hivemind holds them (live_posts_comments_view):
+--   posts    their root posts (depth 0);
+--   comments their replies;
+--   replies  hivemind's children of any of them (by anyone; authors the observer muted left out).
+-- Newest (highest post id) first; the start_author/start_permlink cursor names a rendered
+-- post (a DID for an attested one, resolved by translate_params) and pages strictly below
+-- its id; limit and truncate_body are validated as hivemind does. Each row is hivemind's
+-- bridge_api_get_post object, rendered native with every lite parent named by its DID.
+-- blog / feed need lite social and are refused, as are include_own and community. An
+-- unregistered lite name gets hivemind's unknown-account error.
+CREATE OR REPLACE FUNCTION lite_posts.lite_account_posts(_params JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __did         TEXT := _params->>'account';
+  __name        TEXT := substr(_params->>'account', length('did:lite:') + 1);
+  __max         INT  := hivemind_postgrest_utilities.get_max_posts_per_call_limit();
+  __p           JSONB;
+  __sort        TEXT;
+  __limit       INT;
+  __truncate    INT;
+  __observer    TEXT;
+  __observer_id INT;
+  __post_id     INT;
+  __posts       JSONB;
+BEGIN
+  -- the DID account stays out of hivemind's validation, which takes no DID for an account
+  __p := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params - 'account'),
+    '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "truncate_body": "number", "include_own": "boolean", "community": "string"}'::JSON,
+    1, '{"start_permlink": "permlink must be string"}'::JSONB);
+  __sort := __p->>'sort';
+  IF __sort IN ('blog', 'feed') THEN
+    RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_parameter_validation_exception(
+      'lite account blogs/feeds need lite social');
+  ELSIF __sort IS NULL OR __sort NOT IN ('posts', 'comments', 'replies') THEN
+    RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_parameter_validation_exception(
+      'Unsupported sort for a lite account, valid sorts: posts, comments, replies');
+  END IF;
+  IF __p->>'include_own' IS NOT NULL THEN
+    RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_unexpected_keyword_exception('include_own');
+  ELSIF __p->>'community' IS NOT NULL THEN
+    RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_unexpected_keyword_exception('community');
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM lite_posts.lite_profiles lp WHERE lp.name = __name) THEN
+    RAISE EXCEPTION '%', hivemind_postgrest_utilities.invalid_account_exception('Account ' || __did || ' does not exist');
+  END IF;
+
+  __limit := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), least(20, __max), 1, __max, 'limit');
+  __truncate := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'truncate_body', False), 0, 0, NULL, 'truncate_body');
+  __post_id := hivemind_postgrest_utilities.find_comment_id(
+    COALESCE(__p->>'start_author', ''), COALESCE(__p->>'start_permlink', ''), True);
+  __observer := COALESCE(__p->>'observer', '');
+  __observer_id := hivemind_postgrest_utilities.find_account_id(__observer, True);
+
+  WITH mine AS MATERIALIZED (
+    SELECT hp.id, hp.depth
+    FROM lite_posts.attested_posts ap
+    JOIN hivemind_app.hive_accounts_view ha ON ha.name = ap.l1_author
+    JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = ap.permlink
+    JOIN hivemind_app.live_posts_comments_view hp ON hp.author_id = ha.id AND hp.permlink_id = hpd.id
+    WHERE ap.lite_author = __name AND ap.is_current
+  ), listed AS (
+    SELECT m.id FROM mine m
+    WHERE (__sort = 'posts' AND m.depth = 0) OR (__sort = 'comments' AND m.depth > 0)
+    UNION ALL
+    SELECT hc.id
+    FROM mine m
+    JOIN hivemind_app.live_posts_comments_view hc ON hc.parent_id = m.id
+    WHERE __sort = 'replies'
+      AND (__observer_id = 0 OR NOT EXISTS (
+            SELECT 1 FROM hivemind_app.muted_accounts_by_id_view WHERE observer_id = __observer_id AND muted_id = hc.author_id))
+  ), page AS (
+    SELECT l.id FROM listed l
+    WHERE __post_id = 0 OR l.id < __post_id
+    ORDER BY l.id DESC
+    LIMIT __limit
+  )
+  SELECT jsonb_agg(CASE WHEN __truncate > 0 THEN jsonb_set(r.post, '{body}', to_jsonb(left(r.post->>'body', __truncate)))
+                        ELSE r.post END
+                   ORDER BY r.id DESC)
+  INTO __posts
+  FROM (
+    SELECT pg.id,
+           hivemind_endpoints.bridge_api_get_post(jsonb_build_object('author', ha.name, 'permlink', hpd.permlink)
+             || CASE WHEN __observer = '' THEN '{}'::JSONB ELSE jsonb_build_object('observer', __observer) END) AS post
+    FROM page pg
+    JOIN hivemind_app.live_posts_comments_view hp ON hp.id = pg.id
+    JOIN hivemind_app.hive_accounts_view ha ON ha.id = hp.author_id
+    JOIN hivemind_app.hive_permlink_data hpd ON hpd.id = hp.permlink_id
+  ) r;
+
+  RETURN lite_posts.render_lite_parents(lite_posts.render_posts(COALESCE(__posts, '[]'::JSONB), True));
+END
+$$;
+
+-- lite.get_profile. account = did:lite:<name> (named parameters): a hivemind-shaped profile
+-- from lite_profiles: reputation 25, no blacklists, follow stats 0, `active` the latest
+-- current attestation (the registration while there is none), metadata.profile naming the
+-- gates; an unregistered name (or any other DID) gets hivemind's "account does not exist"
+-- error. Any other account is hivemind's own profile, plus `lite: {gateway: true, pools: []}`
+-- for a registered gate (lite_posts keeps no pools: the list stays empty until something
+-- does).
+CREATE OR REPLACE FUNCTION lite_posts.get_profile(_params JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __did     TEXT;
+  __lp      lite_posts.lite_profiles%ROWTYPE;
+  __profile JSONB;
+BEGIN
+  IF jsonb_typeof(_params) = 'object' AND NOT _params ? 'used_call_keyword' AND _params->>'account' LIKE 'did:%' THEN
+    __did := _params->>'account';
+    PERFORM hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params - 'account'),
+      '{"account": "string", "observer": "string"}'::JSON, 0, NULL);
+    SELECT * INTO __lp FROM lite_posts.lite_profiles lp WHERE lp.did = __did;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_parameter_validation_exception(
+        jsonb_build_array(jsonb_build_object(__did, 'account does not exist'))::TEXT);
+    END IF;
+    RETURN jsonb_build_object(
+      'id',         __lp.id,
+      'name',       __lp.did,
+      'created',    to_char(__lp.created_at, 'YYYY-MM-DD"T"HH24:MI:SS'),
+      'active',     to_char(COALESCE(__lp.active_at, __lp.created_at), 'YYYY-MM-DD"T"HH24:MI:SS'),
+      'post_count', __lp.post_count,
+      'reputation', 25,
+      'blacklists', '[]'::JSONB,
+      'stats',      jsonb_build_object('rank', 0, 'following', 0, 'followers', 0),
+      'metadata',   jsonb_build_object('profile', jsonb_build_object(
+                      'name',  __lp.name,
+                      'about', CASE WHEN __lp.gates IS NULL THEN ''
+                                    ELSE 'Lite account (via ' || array_to_string(__lp.gates, ', ') || ')' END)));
+  END IF;
+
+  __profile := hivemind_endpoints.bridge_api_get_profile(lite_posts.translate_params(_params));
+  IF EXISTS (SELECT 1 FROM lite_posts.bridge_gates g WHERE g.account_name = __profile->>'name') THEN
+    __profile := __profile || jsonb_build_object('lite', jsonb_build_object('gateway', True, 'pools', '[]'::JSONB));
+  END IF;
+  RETURN __profile;
+END
+$$;
+
 CREATE OR REPLACE FUNCTION lite_posts.serve_bridge(_method TEXT, _params JSONB, _native BOOLEAN)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
 AS $$
 BEGIN
+  IF _native AND _method = 'get_account_posts' AND jsonb_typeof(_params) = 'object'
+     AND NOT _params ? 'used_call_keyword' AND _params->>'account' LIKE 'did:lite:%' THEN
+    RETURN lite_posts.lite_account_posts(_params);
+  END IF;
   _params := lite_posts.translate_params(_params);
   CASE _method
     WHEN 'get_discussion' THEN
@@ -423,7 +627,7 @@ BEGIN
     'modes',       jsonb_build_array('compat', 'native'),
     'render_base', render_base(),
     'apps',        jsonb_build_object('posts', custom_json_id()),
-    'methods',     jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts'));
+    'methods',     jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts', 'get_profile'));
 END
 $$;
 
@@ -450,6 +654,8 @@ BEGIN
     WHEN 'lite' THEN
       IF _method IN ('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts') THEN
         RETURN lite_posts.serve_bridge(_method, _params, True);
+      ELSIF _method = 'get_profile' THEN
+        RETURN lite_posts.get_profile(_params);
       ELSIF _method = 'get_info' THEN
         RETURN lite_posts.get_info(_params);
       END IF;
@@ -478,11 +684,14 @@ BEGIN
     RETURN;
   END IF;
   EXECUTE format('GRANT USAGE ON SCHEMA lite_posts TO %I', __role);
-  EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.bridge_gates, lite_posts.app_config TO %I', __role);
+  EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.bridge_gates, lite_posts.app_config, lite_posts.lite_profiles TO %I', __role);
   EXECUTE format('GRANT EXECUTE ON FUNCTION
       lite_posts.intercept(TEXT, TEXT, JSONB),
       lite_posts.serve_bridge(TEXT, JSONB, BOOLEAN),
       lite_posts.ranked_posts(JSONB),
+      lite_posts.lite_account_posts(JSONB),
+      lite_posts.get_profile(JSONB),
+      lite_posts.render_lite_parents(JSONB),
       lite_posts.serve_condenser_content(BOOLEAN, JSONB),
       lite_posts.get_info(JSONB),
       lite_posts.translate_params(JSONB),

@@ -49,7 +49,9 @@ Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemin
   condenser_api.* in compat mode (attribution header) and lite.* in native mode (DIDs, no
   reputation mute), translates DID inputs, keeps a grayed gate's attested posts in
   get_ranked_posts sort=created (global, tag, community; limit and cursor), answers
-  lite.get_info; install_app.sh --hivemind-role grants it and turns hivemind.lite_intercept on.
+  lite.get_info; serves a lite account's posts / comments / replies (lite.get_account_posts)
+  and profile (lite.get_profile, a gate's flagged as a gateway); install_app.sh
+  --hivemind-role grants it and turns hivemind.lite_intercept on.
 
 register_account (a lite_account op) needs no L2 signature; register_gate/attest_post
 (lite_posts ops) are signed over the framework digest (hive.l2_transaction_digest), so
@@ -305,6 +307,14 @@ CREATE OR REPLACE VIEW hivemind_app.live_posts_view AS
   JOIN hivemind_app.hive_accounts_view ha ON ha.name = p.post->>'author'
   LEFT JOIN hivemind_app.hive_communities hc ON hc.name = p.post->>'community'
   WHERE p.ranked;
+-- every live post and comment (hivemind's live_posts_view is its depth-0 subset)
+CREATE OR REPLACE VIEW hivemind_app.live_posts_comments_view AS
+  SELECT 1000 - p.ord AS id, ha.id AS author_id, p.ord AS permlink_id,
+         (SELECT 1000 - pp.ord FROM hivemind_endpoints.stub_posts pp
+          WHERE pp.post->>'author' = p.post->>'parent_author' AND pp.post->>'permlink' = p.post->>'parent_permlink') AS parent_id,
+         CASE WHEN p.post->>'parent_author' = '' THEN 0 ELSE 1 END AS depth
+  FROM hivemind_endpoints.stub_posts p
+  JOIN hivemind_app.hive_accounts_view ha ON ha.name = p.post->>'author';
 CREATE OR REPLACE VIEW hivemind_app.hive_post_tags AS
   SELECT 1000 - p.ord AS post_id, ht.id AS tag_id
   FROM hivemind_endpoints.stub_posts p
@@ -344,6 +354,23 @@ BEGIN
       'Post ' || _author || '/' || _permlink || ' does not exist');
   END IF;
   RETURN COALESCE(__id, 0);
+END $f$;
+
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.invalid_account_exception(_m TEXT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN RETURN hivemind_postgrest_utilities.raise_parameter_validation_exception(_m); END $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.parse_integer_argument_from_json(_params JSONB, _arg_name TEXT, _exception_on_unset_field BOOLEAN)
+RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $f$ SELECT (NULLIF(_params->>_arg_name, ''))::NUMERIC::INT $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.valid_number(
+  _num INT, _default_num INT, _lbound INT DEFAULT NULL, _ubound INT DEFAULT NULL, _name TEXT DEFAULT 'integer value')
+RETURNS INT LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  _num := COALESCE(_num, _default_num);
+  IF (_lbound IS NOT NULL AND _num < _lbound) OR (_ubound IS NOT NULL AND _num > _ubound) THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception(
+      _name || ' = ' || _num || ' outside valid range [' || COALESCE(_lbound::TEXT, '') || ':' || COALESCE(_ubound::TEXT, '') || ']');
+  END IF;
+  RETURN _num;
 END $f$;
 
 -- the stock validation the wrappers rely on: positional args map onto the expected names,
@@ -444,6 +471,23 @@ DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
   ARRAY['sort', 'account', 'start_author', 'start_permlink', 'limit', 'observer', 'truncate_body', 'include_own', 'community']);
 BEGIN
   RETURN hivemind_endpoints.stub_ranked(__p, __p->>'account');
+END $f$;
+
+-- a profile for any author of the canned posts; hivemind's error for anyone else
+CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_profile(_params JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE
+  __p  JSONB := hivemind_endpoints.stub_validate(_params, ARRAY['account', 'observer']);
+  __id INT := (SELECT id FROM hivemind_app.hive_accounts_view WHERE name = __p->>'account');
+BEGIN
+  IF __id IS NULL THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception(
+      jsonb_build_array(jsonb_build_object(__p->>'account', 'account does not exist'))::TEXT);
+  END IF;
+  RETURN jsonb_build_object('id', __id, 'name', __p->>'account', 'created', '2026-01-01T00:00:00',
+    'active', '2026-01-02T00:00:00', 'post_count', 3, 'reputation', 50, 'blacklists', '[]'::JSONB,
+    'stats', jsonb_build_object('rank', 7, 'following', 1, 'followers', 2),
+    'metadata', jsonb_build_object('profile', jsonb_build_object('name', __p->>'account')));
 END $f$;
 
 -- condenser objects carry no `stats`; replies are the direct children
@@ -770,8 +814,10 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert intercept_error(session, "bridge", "get_ranked_posts",
                            {"sort": "created", "start_author": "did:lite:bob", "start_permlink": "p-happy"}) == \
         {"code": -32602, "message": "Assert Exception:lite post not found: did:lite:bob/p-happy"}
-    assert intercept_error(session, "lite", "get_account_posts", {"sort": "posts", "account": "did:lite:alice"}) == \
-        {"code": -32602, "message": "Assert Exception:lite account blogs are not served yet"}
+    # a lite account's posts are lite.* only (see the end of phase 5); other DIDs have none
+    for api, account in (("bridge", "did:lite:alice"), ("lite", "did:hive:alice")):
+        assert intercept_error(session, api, "get_account_posts", {"sort": "posts", "account": account}) == \
+            {"code": -32602, "message": "Assert Exception:lite account blogs are not served yet"}, (api, account)
     # the positional form reaches hivemind untouched
     assert intercept_error(session, "bridge", "get_post", ["did:lite:alice", "p-happy"])["message"] == \
         "Assert Exception:invalid account char"
@@ -868,7 +914,7 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert re.fullmatch(r"[0-9a-f]{7,8}", info["version"]), info
     assert info["modes"] == ["compat", "native"] and info["render_base"] == "https://hive.blog", info
     assert info["apps"] == {"posts": LP}, info
-    assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts"], info
+    assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile"], info
     assert intercept_error(session, "lite", "get_info", {"x": 1})["message"] == \
         "Assert Exception:got an unexpected keyword argument 'x'"
     assert intercept_error(session, "lite", "no_such_method", {}) == \
@@ -939,9 +985,14 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert any("attester mismatch" in e for e in errors) and any("no disavowed" in e for e in errors), errors
 
     # 5c: re-attest the edits (the stale hash fails), and the gate re-posts the deleted permlink
+    #     and two more lite posts for the account reads below: alice's p-reply3, bob's p-bob
+    post_comment("gate1", "p-reply3", marked_meta("alice"))
+    post_comment("gate1", "p-bob", marked_meta("bob"))
     attest("alice", "gate1", "p-edit", ch2, alice_post.public_key)                  # applied
     attest("alice", "gate1", "p-stale", ch, alice_post.public_key, nonce="stale")   # rejected: old version
     attest("alice", "gate1", "p-unmark", ch2, alice_post.public_key)                # applied
+    attest("alice", "gate1", "p-reply3", ch, alice_post.public_key)                 # applied
+    attest("bob", "gate1", "p-bob", ch, bob_post.public_key)                        # applied
     post_comment("gate1", "p-delete", marked_meta("alice"), body=BODY2)
     h5 = drive()
 
@@ -952,7 +1003,7 @@ def test_lite_posts_attestation(haf_node, record_property):
     reposted = attested_row(session, "gate1", "p-delete")
     assert reposted["deleted_block"] is None and reposted["is_current"] is False, reposted
     c = receipt_counts(session, h5c)
-    assert c == {"applied": 2, "rejected": 1}, c
+    assert c == {"applied": 4, "rejected": 1}, c
     errors = receipt_errors(session, h5c)
     assert len(errors) == 1 and "content_hash mismatch" in errors[0], errors
 
@@ -974,6 +1025,86 @@ def test_lite_posts_attestation(haf_node, record_property):
     # the stale version is no target for a DID input either
     assert intercept_error(session, "lite", "get_post", {"author": "did:lite:alice", "permlink": "p-stale"})["message"] == \
         "Assert Exception:lite post not found: did:lite:alice/p-stale"
+
+    # lite account reads. alice's current attested posts are gate1's p-happy, p-double, p-edit
+    # (edited, then re-attested), p-unmark and p-reply3; bob's is gate1's p-bob. Where they sit
+    # comes from hivemind (the stub; newest first): p-edit and p-happy are roots, p-double
+    # replies to alice's own p-happy, p-unmark to bob's p-bob, p-reply3 to a plain L1 post;
+    # p-stale (no longer current) is a root that stays out.
+    r_plain = stub_post("realuser", "plain", "/test", "plain")
+    re_a = stub_post("realuser", "re-a", "gate1/p-edit", "re a")
+    l_reply3 = stub_post("gate1", "p-reply3", "realuser/plain", BODY)
+    l_unmark = stub_post("gate1", "p-unmark", "gate1/p-bob", BODY2)
+    l_bob = stub_post("gate1", "p-bob", "gate1/p-happy", BODY)
+    l_double = stub_post("gate1", "p-double", "gate1/p-happy", BODY)
+    l_stale = stub_post("gate1", "p-stale", "/test", BODY2, gray=True)
+    l_edit = stub_post("gate1", "p-edit", "/test", BODY2, gray=True)
+    l_happy = stub_post("gate1", "p-happy", "/test", BODY)
+    set_stub_posts(session, [(f"{p['author']}/{p['permlink']}", True, p)
+                             for p in (re_a, l_reply3, l_unmark, l_bob, l_double, l_stale, l_edit, r_plain, l_happy)])
+
+    def lite(post: dict, did: str = "did:lite:alice", parent: str | None = None) -> dict:
+        out = {**post, "author": did, "author_reputation": 25, "stats": {"gray": False, "hide": False}}
+        return out if parent is None else {**out, "parent_author": parent}
+
+    alice = {"account": "did:lite:alice"}
+    by_sort = {
+        "posts": [lite(l_edit), lite(l_happy)],
+        "comments": [lite(l_reply3), lite(l_unmark, parent="did:lite:bob"), lite(l_double, parent="did:lite:alice")],
+        "replies": [{**re_a, "parent_author": "did:lite:alice"},
+                    lite(l_bob, did="did:lite:bob", parent="did:lite:alice"), lite(l_double, parent="did:lite:alice")],
+    }
+    for sort, want in by_sort.items():
+        assert intercept(session, "lite", "get_account_posts", {"sort": sort, **alice}) == want, sort
+        first = intercept(session, "lite", "get_account_posts", {"sort": sort, **alice, "limit": 2})
+        assert first == want[:2], (sort, first)
+        cursor = {"start_author": first[-1]["author"], "start_permlink": first[-1]["permlink"]}
+        second = intercept(session, "lite", "get_account_posts", {"sort": sort, **alice, "limit": 2, **cursor})
+        assert first + second == want, (sort, second)
+    # an observer DID is no observer; truncate_body as hivemind applies it
+    assert intercept(session, "lite", "get_account_posts", {"sort": "posts", **alice, "observer": "did:lite:bob"}) == \
+        by_sort["posts"]
+    assert [p["body"] for p in intercept(session, "lite", "get_account_posts",
+                                         {"sort": "posts", **alice, "truncate_body": 1})] == ["b", "b"]
+    for sort in ("blog", "feed"):
+        assert intercept_error(session, "lite", "get_account_posts", {"sort": sort, **alice})["message"] == \
+            "Assert Exception:lite account blogs/feeds need lite social", sort
+    assert intercept_error(session, "lite", "get_account_posts", {"sort": "posts", "account": "did:lite:nobody"}) == \
+        {"code": -32602, "message": "Assert Exception:Account did:lite:nobody does not exist"}
+    assert intercept_error(session, "lite", "get_account_posts", {"sort": "posts", **alice, "limit": 0})["message"] == \
+        "Assert Exception:limit = 0 outside valid range [1:20]"
+    # an L1 account (a gate too) is hivemind's listing, rendered as before
+    assert intercept(session, "lite", "get_account_posts", {"sort": "posts", "account": "realuser"}) == [re_a, r_plain]
+
+    def block_time(block: int) -> str:
+        return session.execute(text("SELECT to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS')"
+                                    f" FROM {LA_SCHEMA}.blocks_view WHERE num = :b"), {"b": block}).scalar()
+
+    def registered(name: str) -> int:
+        return session.execute(text(f"SELECT created_block FROM {LA_SCHEMA}.lite_accounts WHERE name = :n"),
+                               {"n": name}).scalar()
+
+    last_attest = session.execute(text(
+        "SELECT max(attested_block) FROM lite_posts.attested_posts WHERE lite_author = 'alice' AND is_current")).scalar()
+    profile = intercept(session, "lite", "get_profile", alice)
+    assert isinstance(profile["id"], int) and profile["id"] < 0, profile
+    assert profile == {"id": profile["id"], "name": "did:lite:alice", "created": block_time(registered("alice")),
+                       "active": block_time(last_attest), "post_count": 5, "reputation": 25, "blacklists": [],
+                       "stats": {"rank": 0, "following": 0, "followers": 0},
+                       "metadata": {"profile": {"name": "alice", "about": "Lite account (via gate1)"}}}, profile
+    assert intercept(session, "lite", "get_profile", {**alice, "observer": "did:lite:bob"}) == profile
+    bob = intercept(session, "lite", "get_profile", {"account": "did:lite:bob"})
+    assert bob["id"] < 0 and bob["id"] != profile["id"] and bob["post_count"] == 1, bob
+    assert intercept_error(session, "lite", "get_profile", {"account": "did:lite:nobody"}) == \
+        {"code": -32602, "message": 'Assert Exception:[{"did:lite:nobody": "account does not exist"}]'}
+    assert intercept_error(session, "lite", "get_profile", {**alice, "x": 1})["message"] == \
+        "Assert Exception:got an unexpected keyword argument 'x'"
+    # a gate is hivemind's profile flagged as a gateway; any other L1 account is hivemind's own
+    assert intercept(session, "lite", "get_profile", {"account": "gate1"}) == \
+        {**stock(session, "bridge_api_get_profile", {"account": "gate1"}), "lite": {"gateway": True, "pools": []}}
+    assert intercept(session, "lite", "get_profile", {"account": "realuser"}) == \
+        stock(session, "bridge_api_get_profile", {"account": "realuser"})
+    assert intercept(session, "bridge", "get_profile", {"account": "gate1"}) is None
 
     # ===================================================================== #
     # Phase 6: determinism across batch sizes. A gate registers, posts a marked comment
