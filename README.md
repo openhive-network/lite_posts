@@ -114,10 +114,27 @@ installs this, stock `bridge.*` / `condenser_api.*` calls are therefore rendered
   Nothing else changes.
 - **native** — `author` → `did:lite:<name>`; `parent_author` → the DID when the parent is
   itself an attested post in the same result (the only place it can be known);
-  `author_reputation` → `25` (no L1 reputation backs a lite author); `stats.gray` → `false`
-  (a grayed gate does not gray its lite authors; `stats.hide` and community mutes stay as
-  hivemind computed them); `get_discussion` result keys and `replies` entries →
-  `did:lite:<name>/<permlink>`.
+  `author_reputation` → `25` (no L1 reputation backs a lite author), and the gate's
+  reputation verdicts are re-derived from it, i.e. dropped: `MUTED_REPUTATION` (`3`) leaves
+  `stats.muted_reasons` (the key goes when nothing else is left), `reputation-0` /
+  `reputation-1` leave `blacklists`, and `stats.gray` is `true` only while another mute
+  reason remains (community moderation / type / parent, the community role mute);
+  `stats.hide` stays as hivemind computed it; `get_discussion` result keys and `replies`
+  entries → `did:lite:<name>/<permlink>`.
+
+**`created` and grayed gates (both modes).** hivemind's `created` selection drops every
+post of a grayed author unconditionally (global and tag scope; its community scope does
+not), so a shared gate whose reputation falls would take every lite post it relayed out of
+`created`. For `get_ranked_posts` with `sort=created` the seam puts back the **current
+attested posts of grayed gates** (`bridge_gates` × hivemind's `hive_accounts_view.is_grayed`)
+that hivemind's phase one would otherwise have selected: live root posts after the
+`start_author`/`start_permlink` cursor, in the community (unpinned) or tag, not by an
+account the observer muted, passing `muted_reasons_filter` (but for the reputation bit).
+Each is rendered by hivemind's `bridge_api_get_post` (`truncate_body` applied the same
+way), merged in hivemind's order (pinned first, then post id descending), and the page is
+trimmed to `limit`; then rendered in the request's mode like any attested post. With no
+grayed gate this costs one lookup and the result is hivemind's JSONB, unchanged. `tag=my`
+(the observer's communities) is not covered. The gate's own unattested posts stay out.
 
 Only a **current** attestation counts: a post the gate edited after the lite account
 attested is rendered as stock hivemind output in both modes. Each response costs one
@@ -151,7 +168,7 @@ cut to 8 chars; outside the image `git rev-parse --short=8 HEAD`, else `unknown`
 ### Switches and grants
 
 - `install_app.sh --hivemind-role=NAME` grants `NAME` (hivemind's PostgREST role) `USAGE`
-  on schema `lite_posts`, `SELECT` on `attested_posts` and `app_config`, `EXECUTE` on the
+  on schema `lite_posts`, `SELECT` on `attested_posts`, `bridge_gates` and `app_config`, `EXECUTE` on the
   intercept and its wrappers, and turns the seam on:
   `ALTER DATABASE <db> SET hivemind.lite_intercept = 'on'`. A role that does not exist (a
   HAF without hivemind) is skipped with a warning, and the seam stays off.
@@ -171,7 +188,11 @@ optional lite_posts serving intercept"), it is reachable only by a direct SQL ca
 **Hivemind version.** The `hivemind_endpoints.*` signatures the wrappers call
 (`bridge_api_get_discussion|get_post|get_ranked_posts|get_account_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)`,
 `condenser_api_get_content(_params JSONB, _get_replies BOOLEAN, _content_additions BOOLEAN)`)
-and the `raise_*` helpers are hivemind internals, not a stable contract. They were checked
+and the `raise_*` helpers are hivemind internals, not a stable contract; so are what the
+`created` put-back reads: `validate_json_arguments`, `find_comment_id`, `find_account_id`,
+`find_tag_id`, `check_community`, `get_max_posts_per_call_limit` and
+`hivemind_app.hive_accounts_view` / `live_posts_view` / `hive_permlink_data` /
+`hive_post_tags` / `hive_communities` / `muted_accounts_by_id_view` / `hive_roles`. They were checked
 against hivemind `7e9a4bb72d4d8da1018125e60411887c69a3764f` (develop, 2026-10-18), by reading
 the source; the CI test runs against a stub of them. Re-check them on every hivemind bump.
 
@@ -192,7 +213,8 @@ re-attests, a stale-hash re-attest, an edit that drops the marker, re-attesting 
 version, `retract_post` (and its wrong-attester / unknown-post / wrong-signer rejections),
 and a gate delete followed by a re-post — block by block and in one batched range. The
 hivemind serving seam is checked against a stubbed `hivemind_endpoints` (no synced hivemind
-in CI): every intercepted method in both modes, DID input translation and its errors,
+in CI): every intercepted method in both modes, DID input translation and its errors, a
+grayed gate's attested posts in `created` (scopes, limit, cursor, the reputation mute),
 `lite.get_info`, and `install_app.sh --hivemind-role` (grants + GUC, from a fresh connection).
 
 It needs a testnet HAF image carrying the l2 crypto C functions and checkouts of
