@@ -371,24 +371,24 @@ $$;
 -- 28 bits of md5(name), stable across installs and negative, so never a hivemind account id
 -- (two lite accounts may, rarely, share one). A view so hivemind's role needs no grant on
 -- lite_account or the HAF block tables.
+-- The block times are correlated point reads on the block views: a join pushes no equality
+-- through their UNION, so hafd.blocks would be walked up to the context's bound.
 CREATE OR REPLACE VIEW lite_posts.lite_profiles AS
   SELECT la.name,
          'did:lite:' || la.name                                   AS did,
          -1 - ('x' || substr(md5(la.name), 1, 7))::BIT(28)::INT   AS id,
-         rb.created_at,
-         ab.created_at                                            AS active_at,
+         (SELECT b.created_at FROM lite_account.blocks_view b WHERE b.num = la.created_block) AS created_at,
+         (SELECT b.created_at FROM lite_posts.blocks_view b WHERE b.num = s.last_block)     AS active_at,
          s.post_count,
          s.gates
   FROM lite_account.lite_accounts la
-  JOIN lite_account.blocks_view rb ON rb.num = la.created_block
   CROSS JOIN LATERAL (
     SELECT count(*)::INT AS post_count,
            max(ap.attested_block) AS last_block,
            array_agg(DISTINCT ap.l1_author ORDER BY ap.l1_author) AS gates
     FROM lite_posts.attested_posts ap
     WHERE ap.lite_author = la.name AND ap.is_current AND ap.deleted_block IS NULL
-  ) s
-  LEFT JOIN lite_posts.blocks_view ab ON ab.num = s.last_block;
+  ) s;
 
 -- Native mode: names every parent that is a current attested post by its DID. render_posts
 -- can know only the parents in the same result; a lite author's own listing names its
@@ -536,7 +536,8 @@ BEGIN
     __did := _params->>'account';
     PERFORM hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params - 'account'),
       '{"account": "string", "observer": "string"}'::JSON, 0, NULL);
-    SELECT * INTO __lp FROM lite_posts.lite_profiles lp WHERE lp.did = __did;
+    SELECT * INTO __lp FROM lite_posts.lite_profiles lp
+    WHERE lp.name = substr(__did, length('did:lite:') + 1) AND lp.did = __did;
     IF NOT FOUND THEN
       RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_parameter_validation_exception(
         jsonb_build_array(jsonb_build_object(__did, 'account does not exist'))::TEXT);
