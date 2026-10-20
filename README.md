@@ -101,6 +101,7 @@ raised through hivemind's own `hivemind_postgrest_utilities.raise_*` helpers, so
 | `bridge` | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` | compat |
 | `condenser_api` | `get_content`, `get_content_replies` | compat |
 | `lite` | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` — the parameters and response shape of the `bridge` method of the same name | native |
+| `lite` | `get_profile` — `bridge.get_profile`'s parameters (see [Lite account reads](#lite-account-reads)) | native |
 | `lite` | `get_info` (params `{}`) | capability probe |
 | `lite` | anything else | hivemind's unknown-method error |
 
@@ -150,15 +151,63 @@ For the named-parameter (object) form — positional and `call` forms pass throu
   `permlink` / `start_permlink`, to the gate of the current attested post (index
   `bridge_posts (attester, permlink)`); none → parameter-validation error
   `lite post not found: did:lite:<name>/<permlink>`.
-- `account` (`get_account_posts`) as a DID → `lite account blogs are not served yet` (lite
-  profiles and blogs belong to the lite social app).
+- `account` (`get_account_posts`) as `did:lite:<name>` in `lite.*` → the lite author's
+  listing (below); any other DID, or a lite one in `bridge.*` → `lite account blogs are not
+  served yet`.
 - `observer` as a DID → `''` (lite users cannot be observers until lite social exists).
+
+### Lite account reads
+
+`lite.get_account_posts` with `account = did:lite:<name>` (named parameters; `sort`,
+`account`, `start_author`, `start_permlink`, `limit`, `observer`, `truncate_body`) lists the
+lite author's **current** attested posts as hivemind holds them (`live_posts_comments_view`,
+so a post the gate deleted is gone):
+
+| `sort` | rows |
+|---|---|
+| `posts` | their root posts (`parent_author = ''` on L1) |
+| `comments` | their replies |
+| `replies` | hivemind's children of any of their posts, by anyone (lite repliers as DIDs; authors an L1 `observer` muted left out) |
+| `blog`, `feed` | refused: `lite account blogs/feeds need lite social` |
+| anything else | refused: `Unsupported sort for a lite account, valid sorts: posts, comments, replies` |
+
+Newest (highest hivemind post id) first. The cursor `start_author`/`start_permlink` names a
+row as it was **rendered** — a DID for an attested post, resolved like any DID input — and
+the next page starts strictly below it; `limit` (default 20, 1..hivemind's max) and
+`truncate_body` are validated as hivemind does, `include_own` / `community` are rejected as
+unexpected, an `observer` DID is no observer. Each row is hivemind's `bridge_api_get_post`
+object rendered in native mode, with every parent that is a current attested post named by
+its DID (on any page, not only when the parent is in the same result). An unregistered lite
+name gets hivemind's `Account did:lite:<name> does not exist`. An L1 `account` (a gate's
+too) is hivemind's own listing, rendered as before.
+
+`lite.get_profile` with `account = did:lite:<name>` returns a hivemind-shaped profile from
+the `lite_profiles` view:
+
+```json
+{"id": -123456, "name": "did:lite:<name>", "created": "<registration block time>",
+ "active": "<block time of the latest current attestation>", "post_count": 5, "reputation": 25,
+ "blacklists": [], "stats": {"rank": 0, "following": 0, "followers": 0},
+ "metadata": {"profile": {"name": "<name>", "about": "Lite account (via <gate>, <gate>)"}}}
+```
+
+`created` is the block time of the registration in `lite_account`'s registry; `active` falls
+back to it while there is no current attestation; `post_count` counts the current attested
+posts (roots and replies) the gate has not deleted, and `about` names their gates (empty
+when there are none). `id` is app-local: `-1` minus the first 28 bits of `md5(name)` —
+stable and negative, so never a hivemind account id (two lite accounts may, rarely, share
+one). An unregistered name, or any other DID, gets hivemind's
+`[{"<account>": "account does not exist"}]`. For an L1 account it is hivemind's
+`bridge_api_get_profile`, plus `"lite": {"gateway": true, "pools": []}` when the account is a
+registered gate (`bridge_gates`); `pools` stays empty, as lite_posts keeps no pools.
+`bridge.get_profile` is not intercepted: compat frontends keep the stock profile.
 
 ### `lite.get_info`
 
 ```json
 {"version": "<lite_posts commit>", "modes": ["compat", "native"], "render_base": "https://hive.blog",
- "apps": {"posts": "<custom_json id>"}, "methods": ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts"]}
+ "apps": {"posts": "<custom_json id>"},
+ "methods": ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile"]}
 ```
 
 `version` is the image's commit, i.e. its tag: the 8-char short sha `install_app.sh` recorded
@@ -168,7 +217,8 @@ cut to 8 chars; outside the image `git rev-parse --short=8 HEAD`, else `unknown`
 ### Switches and grants
 
 - `install_app.sh --hivemind-role=NAME` grants `NAME` (hivemind's PostgREST role) `USAGE`
-  on schema `lite_posts`, `SELECT` on `attested_posts`, `bridge_gates` and `app_config`, `EXECUTE` on the
+  on schema `lite_posts`, `SELECT` on `attested_posts`, `bridge_gates`, `app_config` and
+  `lite_profiles` (a view, so the role needs nothing on `lite_account` or HAF), `EXECUTE` on the
   intercept and its wrappers, and turns the seam on:
   `ALTER DATABASE <db> SET hivemind.lite_intercept = 'on'`. A role that does not exist (a
   HAF without hivemind) is skipped with a warning, and the seam stays off.
@@ -187,12 +237,16 @@ optional lite_posts serving intercept"), it is reachable only by a direct SQL ca
 
 **Hivemind version.** The `hivemind_endpoints.*` signatures the wrappers call
 (`bridge_api_get_discussion|get_post|get_ranked_posts|get_account_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)`,
-`condenser_api_get_content(_params JSONB, _get_replies BOOLEAN, _content_additions BOOLEAN)`)
-and the `raise_*` helpers are hivemind internals, not a stable contract; so are what the
-`created` put-back reads: `validate_json_arguments`, `find_comment_id`, `find_account_id`,
-`find_tag_id`, `check_community`, `get_max_posts_per_call_limit` and
-`hivemind_app.hive_accounts_view` / `live_posts_view` / `hive_permlink_data` /
-`hive_post_tags` / `hive_communities` / `muted_accounts_by_id_view` / `hive_roles`. They were checked
+`condenser_api_get_content(_params JSONB, _get_replies BOOLEAN, _content_additions BOOLEAN)`,
+`bridge_api_get_profile(_params JSONB)`)
+and the `raise_*` helpers (with `invalid_account_exception`) are hivemind internals, not a
+stable contract; so are what the `created` put-back and the lite account reads use:
+`validate_json_arguments`, `find_comment_id`, `find_account_id`, `find_tag_id`,
+`check_community`, `get_max_posts_per_call_limit`, `valid_number`,
+`parse_integer_argument_from_json` and `hivemind_app.hive_accounts_view` / `live_posts_view`
+/ `live_posts_comments_view` (`id`, `author_id`, `permlink_id`, `parent_id`, `depth`) /
+`hive_permlink_data` / `hive_post_tags` / `hive_communities` / `muted_accounts_by_id_view` /
+`hive_roles`. They were checked
 against hivemind `7e9a4bb72d4d8da1018125e60411887c69a3764f` (develop, 2026-10-18), by reading
 the source; the CI test runs against a stub of them. Re-check them on every hivemind bump.
 
@@ -214,8 +268,9 @@ version, `retract_post` (and its wrong-attester / unknown-post / wrong-signer re
 and a gate delete followed by a re-post — block by block and in one batched range. The
 hivemind serving seam is checked against a stubbed `hivemind_endpoints` (no synced hivemind
 in CI): every intercepted method in both modes, DID input translation and its errors, a
-grayed gate's attested posts in `created` (scopes, limit, cursor, the reputation mute),
-`lite.get_info`, and `install_app.sh --hivemind-role` (grants + GUC, from a fresh connection).
+grayed gate's attested posts in `created` (scopes, limit, cursor, the reputation mute), a
+lite author's `posts` / `comments` / `replies` (paged by DID cursor) and the refusals,
+`lite.get_profile` for a lite author, a gate and a plain account, `lite.get_info`, and `install_app.sh --hivemind-role` (grants + GUC, from a fresh connection).
 
 It needs a testnet HAF image carrying the l2 crypto C functions and checkouts of
 `l2_framework` + `lite_account`:
