@@ -13,7 +13,14 @@
 --     prepended to the body of each attested post.
 --   native  (`lite.*`, same method names and parameters as `bridge.*`): the attested author
 --     (and any attested parent / reply reference / result-map key) becomes
---     did:lite:<name>, author_reputation a neutral 25, stats.gray false.
+--     did:lite:<name>, author_reputation a neutral 25, and the gate's reputation verdicts
+--     are re-derived from that 25 (none): MUTED_REPUTATION (3) leaves
+--     stats.muted_reasons (the key goes when nothing else is left), 'reputation-0' /
+--     'reputation-1' leave blacklists, and stats.gray is true only while another mute
+--     reason remains (community moderation / type / parent, community role mute).
+-- Both modes: bridge.get_ranked_posts sort=created puts back the current attested posts of
+-- GRAYED gates, which hivemind's created selection drops by author reputation (global and
+-- tag scope; see ranked_posts).
 -- Only a CURRENT attestation counts: a version the gate edited after the lite account
 -- attested is rendered exactly as stock hivemind output, in both modes.
 --
@@ -59,8 +66,9 @@ IMMUTABLE
 AS $$
 DECLARE
   __key  TEXT := (_post->>'author') || '/' || (_post->>'permlink');
-  __lite TEXT := _attested->>__key;
-  __pkey TEXT;
+  __lite    TEXT := _attested->>__key;
+  __pkey    TEXT;
+  __reasons JSONB;
 BEGIN
   IF NOT _native THEN
     IF __lite IS NOT NULL THEN
@@ -76,9 +84,21 @@ BEGIN
   IF __lite IS NOT NULL THEN
     _post := jsonb_set(_post, '{author}', to_jsonb('did:lite:' || __lite));
     _post := jsonb_set(_post, '{author_reputation}', to_jsonb(25));  -- no L1 reputation backs a lite author
-    -- a grayed gate must not gray its lite authors' posts; hide / community mute stay as computed
+    -- the gate's reputation verdicts go with its reputation; 25 earns none of them
+    IF jsonb_typeof(_post->'blacklists') = 'array' THEN
+      _post := jsonb_set(_post, '{blacklists}', COALESCE(
+        (SELECT jsonb_agg(b.entry ORDER BY b.ord)
+         FROM jsonb_array_elements(_post->'blacklists') WITH ORDINALITY AS b(entry, ord)
+         WHERE b.entry NOT IN ('"reputation-0"'::JSONB, '"reputation-1"'::JSONB)),
+        '[]'::JSONB));
+    END IF;
     IF jsonb_typeof(_post->'stats') = 'object' THEN
-      _post := jsonb_set(_post, '{stats,gray}', 'false'::JSONB);
+      __reasons := (SELECT jsonb_agg(r.reason ORDER BY r.ord)
+                    FROM jsonb_array_elements(_post->'stats'->'muted_reasons') WITH ORDINALITY AS r(reason, ord)
+                    WHERE r.reason <> '3'::JSONB);   -- MUTED_REPUTATION
+      _post := jsonb_set(_post, '{stats}', (_post->'stats') - 'muted_reasons'
+        || CASE WHEN __reasons IS NULL THEN '{}'::JSONB ELSE jsonb_build_object('muted_reasons', __reasons) END
+        || jsonb_build_object('gray', __reasons IS NOT NULL));
     END IF;
   END IF;
 
@@ -223,6 +243,127 @@ BEGIN
 END
 $$;
 
+-- bridge_api_get_ranked_posts, plus, for sort=created, the current attested posts of grayed
+-- gates. hivemind's created selection drops every post of a grayed author unconditionally
+-- (global and tag scope; its community scope does not, and there this adds nothing), which
+-- would take every lite post a shared gate relayed out of `created` once the gate's
+-- reputation falls. The put-back rows follow hivemind's own phase one otherwise: live root
+-- posts, the start_author/start_permlink cursor (post id), the community (not pinned) or
+-- tag, the observer's muted accounts, muted_reasons_filter (but for the reputation bit, a
+-- lite author is never muted by reputation), `limit`; they are rendered by
+-- bridge_api_get_post (truncate_body applied the same way), merged in hivemind's order
+-- (pinned first, then post id descending) and the whole trimmed to `limit`.
+-- Without a grayed gate this is one bridge_gates x hive_accounts_view lookup on top of
+-- hivemind's call, and the result is hivemind's JSONB, unchanged. tag=my (the observer's
+-- communities) is not covered.
+CREATE OR REPLACE FUNCTION lite_posts.ranked_posts(_params JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __posts        JSONB := hivemind_endpoints.bridge_api_get_ranked_posts(_params);
+  __p            JSONB;
+  __tag          TEXT;
+  __observer     TEXT;
+  __limit        INT;
+  __truncate     INT;
+  __mask         INT;
+  __post_id      INT;
+  __observer_id  INT;
+  __community_id INT;
+  __tag_id       INT;
+  __extra        JSONB;
+BEGIN
+  -- hivemind accepted _params, so this normalization (positional / call forms to named) cannot raise
+  __p := hivemind_postgrest_utilities.validate_json_arguments(_params,
+    '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "truncate_body": "number"}'::JSON,
+    1, '{"start_permlink": "permlink must be string"}'::JSONB);
+  IF __p->>'sort' IS DISTINCT FROM 'created' OR NOT EXISTS (
+       SELECT 1
+       FROM lite_posts.bridge_gates g
+       JOIN hivemind_app.hive_accounts_view ha ON ha.name = g.account_name
+       WHERE ha.is_grayed) THEN
+    RETURN __posts;
+  END IF;
+
+  __tag := COALESCE(__p->>'tag', '');
+  IF __tag = 'my' THEN
+    RETURN __posts;
+  END IF;
+  __observer := COALESCE(__p->>'observer', '');
+  __limit := COALESCE((__p->>'limit')::NUMERIC::INT, least(20, hivemind_postgrest_utilities.get_max_posts_per_call_limit()));
+  __truncate := COALESCE((__p->>'truncate_body')::NUMERIC::INT, 0);
+  IF jsonb_typeof(__p->'muted_reasons_filter') = 'array' THEN
+    __mask := (SELECT bit_or(1 << r::INT) FROM jsonb_array_elements_text(__p->'muted_reasons_filter') AS r);
+  END IF;
+  __mask := COALESCE(__mask, 0);
+  __post_id := hivemind_postgrest_utilities.find_comment_id(
+    COALESCE(__p->>'start_author', ''), COALESCE(__p->>'start_permlink', ''), True);
+  __observer_id := hivemind_postgrest_utilities.find_account_id(__observer, True);
+  IF hivemind_postgrest_utilities.check_community(__tag) THEN
+    __community_id := (SELECT id FROM hivemind_app.hive_communities WHERE name = __tag LIMIT 1);
+    -- a pinned start post pages the unpinned list from its top, as hivemind does
+    IF (SELECT hp.is_pinned FROM hivemind_app.live_posts_view hp WHERE hp.id = __post_id) THEN
+      __post_id := 0;
+    END IF;
+  ELSIF __tag NOT IN ('', 'all') THEN
+    __tag_id := hivemind_postgrest_utilities.find_tag_id(__tag, True);
+  END IF;
+
+  SELECT jsonb_agg(jsonb_build_object('id', r.id, 'post',
+           CASE WHEN __truncate > 0 THEN jsonb_set(r.post, '{body}', to_jsonb(left(r.post->>'body', __truncate)))
+                ELSE r.post END))
+  INTO __extra
+  FROM (
+    SELECT e.id,
+           hivemind_endpoints.bridge_api_get_post(jsonb_build_object('author', e.l1_author, 'permlink', e.permlink)
+             || CASE WHEN __observer = '' THEN '{}'::JSONB ELSE jsonb_build_object('observer', __observer) END) AS post
+    FROM (
+      SELECT hp.id, ap.l1_author, ap.permlink
+      FROM lite_posts.attested_posts ap
+      JOIN hivemind_app.hive_accounts_view ha ON ha.name = ap.l1_author
+      JOIN hivemind_app.hive_permlink_data hpd ON hpd.permlink = ap.permlink
+      JOIN hivemind_app.live_posts_view hp ON hp.author_id = ha.id AND hp.permlink_id = hpd.id
+      WHERE ap.is_current
+        AND ha.is_grayed
+        AND (__post_id = 0 OR hp.id < __post_id)
+        AND (__community_id IS NULL OR (hp.community_id = __community_id AND NOT hp.is_pinned))
+        AND (__tag_id IS NULL OR EXISTS (
+              SELECT 1 FROM hivemind_app.hive_post_tags hpt WHERE hpt.post_id = hp.id AND hpt.tag_id = __tag_id))
+        AND (__observer_id = 0 OR NOT EXISTS (
+              SELECT 1 FROM hivemind_app.muted_accounts_by_id_view WHERE observer_id = __observer_id AND muted_id = ha.id))
+        AND (hp.muted_reasons & __mask) = 0
+        AND NOT ((__mask & 16) <> 0 AND EXISTS (
+              SELECT 1 FROM hivemind_app.hive_roles hr
+              WHERE hr.account_id = ha.id AND hr.community_id = hp.community_id AND hr.role_id = -2))
+      ORDER BY hp.id DESC
+      LIMIT __limit
+    ) e
+  ) r;
+  IF __extra IS NULL THEN
+    RETURN __posts;
+  END IF;
+
+  RETURN (
+    WITH listed AS (
+      SELECT h.post,
+             COALESCE((h.post->'stats'->>'is_pinned')::BOOLEAN, False) AS pinned,
+             hivemind_postgrest_utilities.find_comment_id(h.post->>'author', h.post->>'permlink', False) AS id
+      FROM jsonb_array_elements(__posts) AS h(post)
+    ), merged AS (
+      SELECT l.post, l.pinned, l.id FROM listed l
+      UNION ALL
+      SELECT x.item->'post', False, (x.item->>'id')::INT
+      FROM jsonb_array_elements(__extra) AS x(item)
+      WHERE NOT EXISTS (SELECT 1 FROM listed l WHERE l.id = (x.item->>'id')::INT)
+      ORDER BY 2 DESC, 3 DESC
+      LIMIT __limit
+    )
+    SELECT jsonb_agg(m.post ORDER BY m.pinned DESC, m.id DESC) FROM merged m);
+END
+$$;
+
 CREATE OR REPLACE FUNCTION lite_posts.serve_bridge(_method TEXT, _params JSONB, _native BOOLEAN)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -236,7 +377,7 @@ BEGIN
     WHEN 'get_post' THEN
       RETURN lite_posts.render_one(hivemind_endpoints.bridge_api_get_post(_params), _native);
     WHEN 'get_ranked_posts' THEN
-      RETURN lite_posts.render_posts(hivemind_endpoints.bridge_api_get_ranked_posts(_params), _native);
+      RETURN lite_posts.render_posts(lite_posts.ranked_posts(_params), _native);
     WHEN 'get_account_posts' THEN
       RETURN lite_posts.render_posts(hivemind_endpoints.bridge_api_get_account_posts(_params), _native);
   END CASE;
@@ -337,10 +478,11 @@ BEGIN
     RETURN;
   END IF;
   EXECUTE format('GRANT USAGE ON SCHEMA lite_posts TO %I', __role);
-  EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.app_config TO %I', __role);
+  EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.bridge_gates, lite_posts.app_config TO %I', __role);
   EXECUTE format('GRANT EXECUTE ON FUNCTION
       lite_posts.intercept(TEXT, TEXT, JSONB),
       lite_posts.serve_bridge(TEXT, JSONB, BOOLEAN),
+      lite_posts.ranked_posts(JSONB),
       lite_posts.serve_condenser_content(BOOLEAN, JSONB),
       lite_posts.get_info(JSONB),
       lite_posts.translate_params(JSONB),

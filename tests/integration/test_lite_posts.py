@@ -46,9 +46,10 @@ Per-version scenarios (a gate edit = another comment_operation for the same perm
 
 Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemind_endpoints):
   lite_posts.intercept returns NULL for what it does not serve, renders bridge.* /
-  condenser_api.* in compat mode (attribution header) and lite.* in native mode (DIDs),
-  translates DID inputs, answers lite.get_info; install_app.sh --hivemind-role grants it and
-  turns hivemind.lite_intercept on.
+  condenser_api.* in compat mode (attribution header) and lite.* in native mode (DIDs, no
+  reputation mute), translates DID inputs, keeps a grayed gate's attested posts in
+  get_ranked_posts sort=created (global, tag, community; limit and cursor), answers
+  lite.get_info; install_app.sh --hivemind-role grants it and turns hivemind.lite_intercept on.
 
 register_account (a lite_account op) needs no L2 signature; register_gate/attest_post
 (lite_posts ops) are signed over the framework digest (hive.l2_transaction_digest), so
@@ -255,11 +256,14 @@ def receipt_counts(session, after_block: int) -> dict:
 # --------------------------------------------------------------------------- #
 # No synced hivemind here: the hivemind_endpoints functions the wrappers call return canned
 # posts from a table, with the stock argument validation the wrappers rely on, and the
-# hivemind_postgrest_utilities error helpers raise hivemind's JSON-RPC error shape.
+# hivemind_postgrest_utilities error helpers raise hivemind's JSON-RPC error shape. The
+# hivemind_app relations and lookup helpers the `created` put-back reads are views over the
+# same canned posts (post id = 1000 - ord, so `ord` order is hivemind's id-descending order).
 HIVEMIND_STUB_SQL = r"""
 CREATE SCHEMA IF NOT EXISTS hivemind_postgrest_utilities;
 CREATE SCHEMA IF NOT EXISTS hivemind_endpoints;
-GRANT USAGE ON SCHEMA hivemind_postgrest_utilities, hivemind_endpoints TO PUBLIC;
+CREATE SCHEMA IF NOT EXISTS hivemind_app;
+GRANT USAGE ON SCHEMA hivemind_postgrest_utilities, hivemind_endpoints, hivemind_app TO PUBLIC;
 
 CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.raise_parameter_validation_exception(_m TEXT)
 RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
@@ -277,6 +281,70 @@ BEGIN RETURN hivemind_postgrest_utilities.raise_parameter_validation_exception(
 CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_posts (
   ord INT PRIMARY KEY, root TEXT NOT NULL, ranked BOOLEAN NOT NULL, post JSONB NOT NULL);
 GRANT SELECT ON hivemind_endpoints.stub_posts TO PUBLIC;
+-- the authors whose reputation the stub puts below hivemind's gray line
+CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_grayed (name TEXT PRIMARY KEY);
+
+CREATE OR REPLACE VIEW hivemind_app.hive_accounts_view AS
+  SELECT dense_rank() OVER (ORDER BY a.name)::INT AS id, a.name,
+         EXISTS (SELECT 1 FROM hivemind_endpoints.stub_grayed g WHERE g.name = a.name) AS is_grayed
+  FROM (SELECT DISTINCT post->>'author' AS name FROM hivemind_endpoints.stub_posts) a;
+CREATE OR REPLACE VIEW hivemind_app.hive_permlink_data AS
+  SELECT ord AS id, post->>'permlink' AS permlink FROM hivemind_endpoints.stub_posts;
+CREATE OR REPLACE VIEW hivemind_app.hive_communities AS
+  SELECT dense_rank() OVER (ORDER BY c.name)::INT AS id, c.name
+  FROM (SELECT DISTINCT post->>'community' AS name FROM hivemind_endpoints.stub_posts WHERE post ? 'community') c;
+CREATE OR REPLACE VIEW hivemind_app.hive_tag_data AS
+  SELECT dense_rank() OVER (ORDER BY t.tag)::INT AS id, t.tag
+  FROM (SELECT DISTINCT jsonb_array_elements_text(post->'json_metadata'->'tags') AS tag FROM hivemind_endpoints.stub_posts) t;
+CREATE OR REPLACE VIEW hivemind_app.live_posts_view AS
+  SELECT 1000 - p.ord AS id, ha.id AS author_id, p.ord AS permlink_id, hc.id AS community_id,
+         COALESCE((p.post->'stats'->>'is_pinned')::BOOLEAN, False) AS is_pinned,
+         COALESCE((SELECT bit_or(1 << r::INT) FROM jsonb_array_elements_text(p.post->'stats'->'muted_reasons') AS r
+                   WHERE r::INT < 3), 0) AS muted_reasons
+  FROM hivemind_endpoints.stub_posts p
+  JOIN hivemind_app.hive_accounts_view ha ON ha.name = p.post->>'author'
+  LEFT JOIN hivemind_app.hive_communities hc ON hc.name = p.post->>'community'
+  WHERE p.ranked;
+CREATE OR REPLACE VIEW hivemind_app.hive_post_tags AS
+  SELECT 1000 - p.ord AS post_id, ht.id AS tag_id
+  FROM hivemind_endpoints.stub_posts p
+  CROSS JOIN LATERAL jsonb_array_elements_text(p.post->'json_metadata'->'tags') AS t(tag)
+  JOIN hivemind_app.hive_tag_data ht ON ht.tag = t.tag;
+CREATE TABLE IF NOT EXISTS hivemind_app.muted_accounts_by_id_view (observer_id INT, muted_id INT);
+CREATE TABLE IF NOT EXISTS hivemind_app.hive_roles (account_id INT, community_id INT, role_id INT);
+GRANT SELECT ON ALL TABLES IN SCHEMA hivemind_app TO PUBLIC;
+
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.get_max_posts_per_call_limit()
+RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $f$ SELECT 20 $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.check_community(_name TEXT)
+RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $f$ SELECT COALESCE(_name ~ '^hive-[123]\d{4,6}$', False) $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.find_account_id(_account TEXT, _check BOOLEAN)
+RETURNS INT LANGUAGE sql STABLE AS $f$
+  SELECT COALESCE((SELECT id FROM hivemind_app.hive_accounts_view WHERE name = _account), 0) $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.find_tag_id(_tag_name TEXT, _check BOOLEAN)
+RETURNS INT LANGUAGE plpgsql STABLE AS $f$
+DECLARE __id INT := (SELECT id FROM hivemind_app.hive_tag_data WHERE tag = _tag_name);
+BEGIN
+  IF __id IS NULL AND _check THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception('Tag ' || _tag_name || ' does not exist');
+  END IF;
+  RETURN COALESCE(__id, 0);
+END $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.find_comment_id(_author TEXT, _permlink TEXT, _check BOOLEAN)
+RETURNS INT LANGUAGE plpgsql STABLE AS $f$
+DECLARE __id INT;
+BEGIN
+  IF COALESCE(_author, '') = '' AND COALESCE(_permlink, '') = '' THEN
+    RETURN 0;
+  END IF;
+  SELECT 1000 - ord INTO __id FROM hivemind_endpoints.stub_posts
+  WHERE post->>'author' = _author AND post->>'permlink' = _permlink;
+  IF __id IS NULL AND _check THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception(
+      'Post ' || _author || '/' || _permlink || ' does not exist');
+  END IF;
+  RETURN COALESCE(__id, 0);
+END $f$;
 
 -- the stock validation the wrappers rely on: positional args map onto the expected names,
 -- an unknown keyword is rejected, and account-position args must be L1 names (no DID)
@@ -301,9 +369,20 @@ BEGIN
   RETURN _params;
 END $f$;
 
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.validate_json_arguments(
+  _given_args JSONB, _expected_args JSON, _min_args_number INT, _special_errors_if_type_not_valid JSONB)
+RETURNS JSONB LANGUAGE sql IMMUTABLE AS $f$
+  SELECT hivemind_endpoints.stub_validate(_given_args, ARRAY(SELECT json_object_keys(_expected_args))) $f$;
+
+-- ranked / account posts after the start post, in `ord` order, up to `limit`; a `tag` is a
+-- community (hive-NNNNN) or a json_metadata tag, and sort=created drops grayed authors
+-- outside a community, as hivemind's created selection does
 CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_ranked(_params JSONB, _account TEXT)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
-DECLARE __start INT := 0;
+DECLARE
+  __start INT := 0;
+  __tag   TEXT := COALESCE(NULLIF(_params->>'tag', 'all'), '');
+  __comm  BOOLEAN := hivemind_postgrest_utilities.check_community(__tag);
 BEGIN
   IF COALESCE(_params->>'start_author', '') <> '' THEN
     SELECT ord INTO __start FROM hivemind_endpoints.stub_posts
@@ -313,8 +392,15 @@ BEGIN
         'Post ' || (_params->>'start_author') || '/' || (_params->>'start_permlink') || ' does not exist');
     END IF;
   END IF;
-  RETURN COALESCE((SELECT jsonb_agg(post ORDER BY ord) FROM hivemind_endpoints.stub_posts
-                   WHERE ranked AND ord > __start AND (_account IS NULL OR post->>'author' = _account)), '[]');
+  RETURN COALESCE((SELECT jsonb_agg(r.post ORDER BY r.ord) FROM (
+    SELECT ord, post FROM hivemind_endpoints.stub_posts
+    WHERE ranked AND ord > __start AND (_account IS NULL OR post->>'author' = _account)
+      AND (__tag = '' OR (__comm AND post->>'community' = __tag)
+           OR (NOT __comm AND COALESCE(post->'json_metadata'->'tags' ? __tag, False)))
+      AND NOT (_params->>'sort' = 'created' AND NOT __comm
+               AND post->>'author' IN (SELECT name FROM hivemind_endpoints.stub_grayed))
+    ORDER BY ord
+    LIMIT COALESCE((_params->>'limit')::INT, 20)) r), '[]');
 END $f$;
 
 CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_post(_params JSONB)
@@ -428,7 +514,7 @@ def header(lite: str, gate: str, url: str) -> str:
 # --------------------------------------------------------------------------- #
 # test
 # --------------------------------------------------------------------------- #
-def test_lite_posts_attestation(haf_node):
+def test_lite_posts_attestation(haf_node, record_property):
     init_node = tt.InitNode()
     apply_block_log_type_to_monolithic_workaround(init_node)
     init_node.run()
@@ -689,6 +775,92 @@ def test_lite_posts_attestation(haf_node):
     # the positional form reaches hivemind untouched
     assert intercept_error(session, "bridge", "get_post", ["did:lite:alice", "p-happy"])["message"] == \
         "Assert Exception:invalid account char"
+
+    # `created` and a grayed gate. hivemind's created selection drops every post of a grayed
+    # author outside communities, so without the seam a gate whose reputation falls would
+    # take all the lite posts it relayed with it. The seam puts back the gate's current
+    # attested posts (gate1/p-double, gate1/p-happy) in hivemind's order, within the scope,
+    # cursor and limit; the gate's own unattested post (gate1/p-jump) stays out.
+    comm = "hive-123456"
+
+    def created_post(author: str, permlink: str, tags: list[str], community: str | None = None) -> dict:
+        post = {**stub_post(author, permlink, "/test", f"body of {permlink}"), "json_metadata": {"tags": tags}}
+        return post if community is None else {**post, "community": community}
+
+    def grayed(post: dict) -> dict:   # hivemind's object for a grayed author (reputation below 1)
+        return {**post, "author_reputation": 0, "blacklists": ["reputation-0"],
+                "stats": {"gray": True, "hide": False, "muted_reasons": [3]}}
+
+    r_new = created_post("realuser", "c-new", ["test"], comm)
+    g_double = grayed(created_post("gate1", "p-double", ["test"], comm))
+    g_jump = grayed(created_post("gate1", "p-jump", ["test"], comm))
+    r_mid = created_post("realuser", "c-mid", ["test"])
+    g_happy = grayed(created_post("gate1", "p-happy", ["other"]))
+    r_old = created_post("realuser", "c-old", ["test"])
+    set_stub_posts(session, [(f"{p['author']}/{p['permlink']}", True, p)
+                             for p in (r_new, g_double, g_jump, r_mid, g_happy, r_old)])
+
+    def as_compat(post: dict) -> dict:
+        return {**post, "body": header("alice", "gate1", post["url"]) + post["body"]}
+
+    def as_native(post: dict) -> dict:   # no reputation verdict on a lite author
+        return {**post, "author": "did:lite:alice", "author_reputation": 25, "blacklists": [],
+                "stats": {"gray": False, "hide": False}}
+
+    created = {"sort": "created"}
+    # no grayed gate: hivemind's selection as is, and the bench line for that path
+    assert intercept(session, "bridge", "get_ranked_posts", created) == \
+        [r_new, as_compat(g_double), g_jump, r_mid, as_compat(g_happy), r_old]
+
+    def ms_per_call(sql: str, n: int = 200) -> float:
+        t0 = time.perf_counter()
+        for _ in range(n):
+            session.execute(text(sql), {"p": json.dumps(created)}).scalar()
+        return (time.perf_counter() - t0) * 1000 / n
+
+    seam_ms = ms_per_call("SELECT lite_posts.intercept('bridge', 'get_ranked_posts', CAST(:p AS jsonb))::text")
+    stock_ms = ms_per_call("SELECT hivemind_endpoints.bridge_api_get_ranked_posts(CAST(:p AS jsonb))::text")
+    bench = f"seam {seam_ms:.3f} ms/call, stock {stock_ms:.3f} ms/call"
+    tt.logger.info(f"bench bridge.get_ranked_posts sort=created, no grayed gate: {bench}")
+    record_property("bench_created_no_grayed_gate", bench)   # e2e.xml
+
+    session.execute(text("INSERT INTO hivemind_endpoints.stub_grayed VALUES ('gate1')"))
+    session.commit()
+    assert stock(session, "bridge_api_get_ranked_posts", created) == [r_new, r_mid, r_old]
+    assert intercept(session, "bridge", "get_ranked_posts", created) == \
+        [r_new, as_compat(g_double), r_mid, as_compat(g_happy), r_old]
+    assert intercept(session, "lite", "get_ranked_posts", created) == \
+        [r_new, as_native(g_double), r_mid, as_native(g_happy), r_old]
+    # limit and cursor (a DID cursor too); the positional form gets the same
+    assert intercept(session, "lite", "get_ranked_posts", {**created, "limit": 2}) == [r_new, as_native(g_double)]
+    assert intercept(session, "lite", "get_ranked_posts", ["created", "", "", 2]) == [r_new, as_native(g_double)]
+    assert intercept(session, "lite", "get_ranked_posts",
+                     {**created, "limit": 2, "start_author": "did:lite:alice", "start_permlink": "p-double"}) == \
+        [r_mid, as_native(g_happy)]
+    assert intercept(session, "bridge", "get_ranked_posts",
+                     {**created, "limit": 2, "start_author": "realuser", "start_permlink": "c-mid"}) == \
+        [as_compat(g_happy), r_old]
+    # tag scope
+    assert stock(session, "bridge_api_get_ranked_posts", {**created, "tag": "test"}) == [r_new, r_mid, r_old]
+    assert intercept(session, "bridge", "get_ranked_posts", {**created, "tag": "test"}) == \
+        [r_new, as_compat(g_double), r_mid, r_old]
+    assert intercept(session, "lite", "get_ranked_posts", {**created, "tag": "other"}) == [as_native(g_happy)]
+    # community scope: hivemind keeps grayed authors there; nothing is added twice, and the
+    # gate's own post keeps its reputation mute where an attested one loses it
+    in_comm = {**created, "tag": comm}
+    assert stock(session, "bridge_api_get_ranked_posts", in_comm) == [r_new, g_double, g_jump]
+    assert intercept(session, "bridge", "get_ranked_posts", in_comm) == [r_new, as_compat(g_double), g_jump]
+    assert intercept(session, "lite", "get_ranked_posts", in_comm) == [r_new, as_native(g_double), g_jump]
+    assert intercept(session, "lite", "get_post", {"author": "gate1", "permlink": "p-jump"})["stats"] == \
+        {"gray": True, "hide": False, "muted_reasons": [3]}
+    assert intercept(session, "lite", "get_post", {"author": "gate1", "permlink": "p-double"}) == as_native(g_double)
+    # another mute reason stays, and keeps the post gray
+    muted = {**g_double, "stats": {**g_double["stats"], "muted_reasons": [0, 3]}}
+    set_stub_posts(session, [("gate1/p-double", True, muted)])
+    assert intercept(session, "lite", "get_post", {"author": "gate1", "permlink": "p-double"})["stats"] == \
+        {"gray": True, "hide": False, "muted_reasons": [0]}
+    session.execute(text("DELETE FROM hivemind_endpoints.stub_grayed"))
+    session.commit()
 
     # lite.get_info: the capability probe; any other lite.* method is hivemind's unknown method
     info = intercept(session, "lite", "get_info", {})
