@@ -607,7 +607,9 @@ BEGIN
 END
 $$;
 
--- lite.get_info: the capability probe a client runs once per node.
+-- lite.get_info: the capability probe a client runs once per node. Each registered
+-- extension's info adds its `methods` (deduplicated, in order) and `apps`; `extensions`
+-- (schema and version of each) is present once one is registered.
 CREATE OR REPLACE FUNCTION lite_posts.get_info(_params JSONB)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -615,7 +617,13 @@ STABLE
 SET search_path TO lite_posts, public
 AS $$
 DECLARE
-  __extra TEXT;
+  __extra      TEXT;
+  __methods    JSONB := jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts', 'get_profile');
+  __apps       JSONB := jsonb_build_object('posts', custom_json_id());
+  __extensions JSONB := '[]'::JSONB;
+  __ext        JSONB;
+  __method     JSONB;
+  __info       JSONB;
 BEGIN
   IF jsonb_typeof(_params) = 'object' THEN
     SELECT k INTO __extra FROM jsonb_object_keys(_params) AS k LIMIT 1;
@@ -623,25 +631,78 @@ BEGIN
       RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_unexpected_keyword_exception(__extra);
     END IF;
   END IF;
+  FOR __ext IN SELECT jsonb_array_elements(extension_infos()) LOOP
+    __info := COALESCE(__ext->'info', '{}'::JSONB);
+    FOR __method IN SELECT jsonb_array_elements(COALESCE(__info->'methods', '[]'::JSONB)) LOOP
+      IF NOT __methods @> jsonb_build_array(__method) THEN
+        __methods := __methods || jsonb_build_array(__method);
+      END IF;
+    END LOOP;
+    __apps := __apps || COALESCE(__info->'apps', '{}'::JSONB);
+    __extensions := __extensions || jsonb_build_array(jsonb_build_object(
+      'schema', __ext->'schema', 'version', __info->'version'));
+  END LOOP;
   RETURN jsonb_build_object(
     'version',     (SELECT value FROM app_config WHERE key = 'version'),
     'modes',       jsonb_build_array('compat', 'native'),
     'render_base', render_base(),
-    'apps',        jsonb_build_object('posts', custom_json_id()),
-    'methods',     jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts', 'get_profile'));
+    'apps',        __apps,
+    'methods',     __methods)
+    || CASE WHEN __extensions = '[]'::JSONB THEN '{}'::JSONB
+            ELSE jsonb_build_object('extensions', __extensions) END;
 END
 $$;
 
--- The entry point hivemind's dispatcher calls before its own dispatch. NULL = not handled.
--- The unhandled path is a CASE on the two text arguments with no table access; no SET
--- clause either (all names are qualified), so it stays as cheap as a PL/pgSQL call gets.
+-- Extension apps (e.g. lite_social) that serve through the same seam: install-time
+-- configuration like app_config, deliberately NOT registered with HAF. Registered with
+-- register_intercept_extension; the dispatcher (intercept) and extension_infos are
+-- generated from it by rebuild_intercept, so serving never reads this table.
+CREATE TABLE IF NOT EXISTS lite_posts.intercept_extensions (
+  priority           INT  NOT NULL,
+  schema_name        TEXT NOT NULL,
+  intercept_function TEXT NOT NULL,   -- <schema>.<fn>(_api TEXT, _method TEXT, _params JSONB) RETURNS JSONB
+  info_function      TEXT,            -- <schema>.<fn>() RETURNS JSONB, merged into lite.get_info
+  CONSTRAINT pk_intercept_extensions PRIMARY KEY (schema_name)
+);
+
+-- (Re)generates lite_posts.intercept, the entry point hivemind's dispatcher calls before its
+-- own dispatch (NULL = not handled), and lite_posts.extension_infos, from
+-- intercept_extensions. Each registered extension's intercept is called first, in
+-- (priority, schema) order, and answers when it returns non-NULL; then lite_posts' own
+-- dispatch, whose unknown-`lite.*` error stays last. Both functions are plain PL/pgSQL
+-- with the extensions' calls written in: no table access per call, and no SET clause (all
+-- names are qualified), so the unhandled path stays as cheap as a PL/pgSQL call gets.
+-- Re-grants EXECUTE on both to the role recorded in app_config (`hivemind_role`).
+CREATE OR REPLACE FUNCTION lite_posts.rebuild_intercept()
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+AS $rebuild$
+DECLARE
+  __calls TEXT;
+  __infos TEXT;
+  __role  TEXT;
+BEGIN
+  SELECT
+    COALESCE(string_agg(format(
+      E'  __r := %I.%I(_api, _method, _params);\n  IF __r IS NOT NULL THEN\n    RETURN __r;\n  END IF;\n',
+      e.schema_name, e.intercept_function), '' ORDER BY e.priority, e.schema_name), ''),
+    COALESCE(string_agg(format('jsonb_build_object(%L, %L, %L, %s)', 'schema', e.schema_name, 'info',
+      COALESCE(format('%I.%I()', e.schema_name, e.info_function), 'NULL::JSONB')),
+      ', ' ORDER BY e.priority, e.schema_name), '')
+  INTO __calls, __infos
+  FROM lite_posts.intercept_extensions e;
+
+  EXECUTE format($tmpl$
 CREATE OR REPLACE FUNCTION lite_posts.intercept(_api TEXT, _method TEXT, _params JSONB)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
 AS $$
+DECLARE
+  __r JSONB;
 BEGIN
-  CASE _api
+%s  CASE _api
     WHEN 'bridge' THEN
       IF _method IN ('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts') THEN
         RETURN lite_posts.serve_bridge(_method, _params, False);
@@ -660,13 +721,87 @@ BEGIN
       ELSIF _method = 'get_info' THEN
         RETURN lite_posts.get_info(_params);
       END IF;
-      RAISE EXCEPTION '%', hivemind_postgrest_utilities.raise_method_not_found_exception('lite.' || _method);
+      RAISE EXCEPTION '%%', hivemind_postgrest_utilities.raise_method_not_found_exception('lite.' || _method);
     ELSE
       NULL;
   END CASE;
   RETURN NULL;
 END
 $$;
+$tmpl$, __calls);
+
+  -- {"schema": ..., "info": <its info function's result, or null>} of every extension, in
+  -- dispatch order.
+  EXECUTE format($tmpl$
+CREATE OR REPLACE FUNCTION lite_posts.extension_infos()
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+BEGIN
+  RETURN jsonb_build_array(%s);
+END
+$$;
+$tmpl$, __infos);
+
+  SELECT value INTO __role FROM lite_posts.app_config WHERE key = 'hivemind_role';
+  IF __role IS NOT NULL AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = __role) THEN
+    EXECUTE format('GRANT EXECUTE ON FUNCTION lite_posts.intercept(TEXT, TEXT, JSONB), lite_posts.extension_infos() TO %I', __role);
+  END IF;
+END
+$rebuild$;
+
+-- Registers (or re-registers) extension _schema: its _intercept_function
+-- (_api TEXT, _method TEXT, _params JSONB) RETURNS JSONB is called before lite_posts' own
+-- dispatch (lower _priority first), its optional _info_function() RETURNS JSONB
+-- ({"methods": [...], "apps": {...}, "version": ...}) is merged into lite.get_info. Raises,
+-- changing nothing, when a function does not exist with that signature. The extension's
+-- installer grants hivemind's role USAGE on _schema and EXECUTE on both functions.
+CREATE OR REPLACE FUNCTION lite_posts.register_intercept_extension(
+  _schema TEXT, _intercept_function TEXT, _info_function TEXT DEFAULT NULL, _priority INT DEFAULT 100)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+  __fn REGPROCEDURE;
+BEGIN
+  __fn := to_regprocedure(format('%I.%I(text, text, jsonb)', _schema, _intercept_function));
+  IF __fn IS NULL OR (SELECT prorettype FROM pg_proc WHERE oid = __fn) <> 'jsonb'::REGTYPE THEN
+    RAISE EXCEPTION 'intercept function %.%(TEXT, TEXT, JSONB) RETURNS JSONB does not exist',
+      quote_ident(_schema), quote_ident(_intercept_function);
+  END IF;
+  IF _info_function IS NOT NULL THEN
+    __fn := to_regprocedure(format('%I.%I()', _schema, _info_function));
+    IF __fn IS NULL OR (SELECT prorettype FROM pg_proc WHERE oid = __fn) <> 'jsonb'::REGTYPE THEN
+      RAISE EXCEPTION 'info function %.%() RETURNS JSONB does not exist',
+        quote_ident(_schema), quote_ident(_info_function);
+    END IF;
+  END IF;
+  INSERT INTO lite_posts.intercept_extensions (priority, schema_name, intercept_function, info_function)
+  VALUES (_priority, _schema, _intercept_function, _info_function)
+  ON CONFLICT (schema_name) DO UPDATE
+    SET priority = EXCLUDED.priority, intercept_function = EXCLUDED.intercept_function,
+        info_function = EXCLUDED.info_function;
+  PERFORM lite_posts.rebuild_intercept();
+END
+$$;
+
+-- Removes extension _schema from the dispatcher (a no-op for one not registered).
+CREATE OR REPLACE FUNCTION lite_posts.unregister_intercept_extension(_schema TEXT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+BEGIN
+  DELETE FROM lite_posts.intercept_extensions WHERE schema_name = _schema;
+  PERFORM lite_posts.rebuild_intercept();
+END
+$$;
+
+-- The dispatcher is always generated, so a reinstall over an existing database keeps every
+-- registered extension.
+SELECT lite_posts.rebuild_intercept();
 
 -- Grants for the role hivemind's PostgREST runs as, and the switch that turns the seam on
 -- (a database default: pooled connections pick it up only when they reconnect; the off
@@ -684,6 +819,9 @@ BEGIN
     RAISE WARNING 'role % does not exist: no lite_posts grants, hivemind.lite_intercept left unchanged', __role;
     RETURN;
   END IF;
+  -- rebuild_intercept re-grants the generated functions to it
+  INSERT INTO lite_posts.app_config (key, value) VALUES ('hivemind_role', __role)
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
   EXECUTE format('GRANT USAGE ON SCHEMA lite_posts TO %I', __role);
   EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.bridge_gates, lite_posts.app_config, lite_posts.lite_profiles TO %I', __role);
   EXECUTE format('GRANT EXECUTE ON FUNCTION
@@ -695,6 +833,7 @@ BEGIN
       lite_posts.render_lite_parents(JSONB),
       lite_posts.serve_condenser_content(BOOLEAN, JSONB),
       lite_posts.get_info(JSONB),
+      lite_posts.extension_infos(),
       lite_posts.translate_params(JSONB),
       lite_posts.resolve_lite_author(TEXT, TEXT),
       lite_posts.render_discussion(JSONB, BOOLEAN),

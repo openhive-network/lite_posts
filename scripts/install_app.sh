@@ -19,7 +19,10 @@
 # seam uses and turns the seam on for this database (ALTER DATABASE ... SET
 # hivemind.lite_intercept = 'on'; pooled connections pick that up only when they reconnect;
 # the off switch is ALTER DATABASE <db> RESET hivemind.lite_intercept). A role that does
-# not exist (a HAF without hivemind) is skipped with a warning.
+# not exist (a HAF without hivemind) is skipped with a warning. The role is recorded
+# (app_config `hivemind_role`) so that regenerating the intercept -- on every install, and
+# whenever an extension app registers with lite_posts.register_intercept_extension -- keeps
+# its grant. Registered extensions survive a reinstall: the intercept is rebuilt from them.
 set -e
 set -o pipefail
 
