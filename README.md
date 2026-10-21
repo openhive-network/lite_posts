@@ -92,7 +92,8 @@ the stock `hivemind_endpoints.*` function and rewrites the returned JSONB from
 `lite_posts.intercept(_api TEXT, _method TEXT, _params JSONB) RETURNS JSONB` is the single
 entry point hivemind's PostgREST dispatcher calls first, when its `hivemind.lite_intercept`
 GUC is `on`. It returns **NULL** for any `(api, method)` it does not handle — a `CASE` on the
-two text arguments, no table access — and hivemind then runs its stock path. Errors are
+two text arguments, no table access — and hivemind then runs its stock path (registered
+extensions are asked first, see [Extending the serving seam](#extending-the-serving-seam)). Errors are
 raised through hivemind's own `hivemind_postgrest_utilities.raise_*` helpers, so
 `hivemind_endpoints.home` returns them as standard JSON-RPC error objects.
 
@@ -214,6 +215,43 @@ registered gate (`bridge_gates`); `pools` stays empty, as lite_posts keeps no po
 (`LITE_POSTS_VERSION`, set in the image from the build commit by `scripts/build_images.sh` and
 cut to 8 chars; outside the image `git rev-parse --short=8 HEAD`, else `unknown`).
 
+With an extension registered (below), `methods` also lists the extension's methods, `apps`
+its apps, and `"extensions": [{"schema": "<schema>", "version": <its info's version>}, ...]`
+names each one; the key is absent while none is.
+
+### Extending the serving seam
+
+There is one lite serving surface, the `lite.*` family above; another lite app (e.g.
+`lite_social`) extends it from its own install instead of replacing `lite_posts.intercept`:
+
+```sql
+SELECT lite_posts.register_intercept_extension('lite_social', 'intercept', 'info', 100);
+SELECT lite_posts.unregister_intercept_extension('lite_social');
+```
+
+- `<schema>.<intercept>(_api TEXT, _method TEXT, _params JSONB) RETURNS JSONB` has the
+  intercept's contract: NULL = not handled, a raised hivemind error is the response. It sees
+  every call before lite_posts does, so it can add `lite.<method>`s (lite_posts' unknown-method
+  error is raised only after every extension declined) or pre-empt one lite_posts serves.
+- `<schema>.<info>() RETURNS JSONB` (optional) returns
+  `{"methods": [...], "apps": {...}, "version": ...}`, merged into `lite.get_info`.
+- Extensions are asked in ascending priority (default 100; ties by schema name). Registering
+  an existing schema again updates its row.
+- Registration checks both functions exist with those signatures (it raises, and changes
+  nothing, otherwise) and runs as the installing admin.
+- **Grants are the extension's**: its installer must `GRANT USAGE ON SCHEMA <schema>` and
+  `GRANT EXECUTE` on both functions (and whatever they read) to hivemind's role; lite_posts
+  does not know that role at the extension's install time.
+
+The registrations live in `lite_posts.intercept_extensions` (install-time configuration like
+`app_config`, not registered with HAF), but serving never reads it:
+`lite_posts.rebuild_intercept()` (run by register / unregister and by every lite_posts
+install) regenerates `lite_posts.intercept` and `lite_posts.extension_infos()` with each
+extension's call written in. A lite_posts reinstall therefore keeps every registered
+extension, and the rebuild re-grants both functions to the role `--hivemind-role` recorded
+(`app_config` key `hivemind_role`). An extension that drops its functions must unregister
+first, or every intercepted call fails.
+
 ### Switches and grants
 
 - `install_app.sh --hivemind-role=NAME` grants `NAME` (hivemind's PostgREST role) `USAGE`
@@ -270,7 +308,7 @@ hivemind serving seam is checked against a stubbed `hivemind_endpoints` (no sync
 in CI): every intercepted method in both modes, DID input translation and its errors, a
 grayed gate's attested posts in `created` (scopes, limit, cursor, the reputation mute), a
 lite author's `posts` / `comments` / `replies` (paged by DID cursor) and the refusals,
-`lite.get_profile` for a lite author, a gate and a plain account, `lite.get_info`, and `install_app.sh --hivemind-role` (grants + GUC, from a fresh connection).
+`lite.get_profile` for a lite author, a gate and a plain account, `lite.get_info`, `install_app.sh --hivemind-role` (grants + GUC, from a fresh connection), and a registered extension (new and pre-empted `lite.*` methods, the `get_info` merge, surviving a reinstall, unregistering, a refused registration).
 
 It needs a testnet HAF image carrying the l2 crypto C functions and checkouts of
 `l2_framework` + `lite_account`:
