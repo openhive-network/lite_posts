@@ -52,7 +52,10 @@ Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemin
   lite.get_info; serves a lite account's posts / comments / replies (lite.get_account_posts)
   and profile (lite.get_profile, a gate's flagged as a gateway) without a plan that walks
   hafd.blocks (EXPLAIN: every block-table scan carries an equality on num); install_app.sh
-  --hivemind-role grants it and turns hivemind.lite_intercept on.
+  --hivemind-role grants it and turns hivemind.lite_intercept on. An extension registered with
+  register_intercept_extension adds and pre-empts lite.* methods and merges into
+  lite.get_info, keeps doing so across a reinstall (and its role grant), and is gone once
+  unregistered; a registration naming a missing function is refused.
 
 register_account (a lite_account op) needs no L2 signature; register_gate/attest_post
 (lite_posts ops) are signed over the framework digest (hive.l2_transaction_digest), so
@@ -507,6 +510,29 @@ BEGIN
 END $f$;
 """
 HIVEMIND_ROLE = "lite_posts_hm_test"
+
+# A lite_posts extension app (as lite_social is), installed as its own installer would: the
+# grants to hivemind's role are the extension's.
+LITE_EXT_SQL = f"""
+CREATE SCHEMA IF NOT EXISTS lite_ext;
+CREATE OR REPLACE FUNCTION lite_ext.intercept(_api TEXT, _method TEXT, _params JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+BEGIN
+  IF _api = 'lite' AND _method = 'get_frob' THEN
+    RETURN '{{"frob": 42}}'::JSONB;
+  END IF;
+  IF _api = 'lite' AND _method = 'get_profile' AND _params->>'account' = 'did:lite:bob' THEN
+    RETURN '{{"name": "bob by lite_ext"}}'::JSONB;
+  END IF;
+  RETURN NULL;
+END $f$;
+CREATE OR REPLACE FUNCTION lite_ext.info()
+RETURNS JSONB LANGUAGE sql STABLE AS $f$
+  SELECT '{{"methods": ["get_profile", "get_frob"], "apps": {{"frob": "lite_ext"}}, "version": "ext-1"}}'::JSONB
+$f$;
+GRANT USAGE ON SCHEMA lite_ext TO {HIVEMIND_ROLE};
+GRANT EXECUTE ON FUNCTION lite_ext.intercept(TEXT, TEXT, JSONB), lite_ext.info() TO {HIVEMIND_ROLE};
+"""
 
 
 def install_hivemind_stub(url: str) -> None:
@@ -1137,6 +1163,66 @@ def test_lite_posts_attestation(haf_node, record_property):
                                       f" JOIN {LA_SCHEMA}.blocks_view b ON b.num = la.created_block"
                                       " WHERE la.name = :n", {"n": "alice"})
     assert any(u["Relation Name"] == "blocks" for u in unbounded), unbounded   # the guard sees the trap
+
+    # An extension app serving through the seam (as lite_social does): it adds lite.get_frob,
+    # pre-empts lite.get_profile for bob only, and survives a lite_posts reinstall.
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-q", "-f", "-"],
+                   input=LITE_EXT_SQL, text=True, check=True)
+    session.execute(text("SELECT lite_posts.register_intercept_extension('lite_ext', 'intercept', 'info')"))
+    session.commit()
+
+    def check_extension() -> None:
+        assert intercept(session, "lite", "get_frob", {}) == {"frob": 42}
+        assert intercept(session, "lite", "get_profile", {"account": "did:lite:bob"}) == {"name": "bob by lite_ext"}
+        assert intercept(session, "lite", "get_profile", alice) == profile
+        assert intercept(session, "bridge", "get_post", plain_ref) == stock(session, "bridge_api_get_post", plain_ref)
+        assert intercept(session, "bridge", "get_profile", {"account": "gate1"}) is None
+        info = intercept(session, "lite", "get_info", {})
+        assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts",
+                                   "get_profile", "get_frob"], info
+        assert info["apps"] == {"posts": LP, "frob": "lite_ext"}, info
+        assert info["extensions"] == [{"schema": "lite_ext", "version": "ext-1"}], info
+
+    plain_ref = {"author": "realuser", "permlink": "plain"}
+    set_stub_posts(session, [("realuser/plain", False, plain)])
+    check_extension()
+    # the hot path reads no table to find the extensions
+    plan = json.dumps(session.execute(text(
+        "EXPLAIN (VERBOSE, FORMAT JSON) SELECT lite_posts.intercept('lite', 'get_info', '{}')")).scalar())
+    assert "intercept_extensions" not in plan, plan
+    assert "intercept_extensions" not in session.execute(text(
+        "SELECT pg_get_functiondef('lite_posts.intercept(text, text, jsonb)'::regprocedure)")).scalar()
+    # a reinstall over the database rebuilds the dispatcher from the registrations and keeps
+    # the recorded role's grant
+    subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={LP}"],
+                   check=True)
+    check_extension()
+    assert session.execute(text("SELECT value FROM lite_posts.app_config WHERE key = 'hivemind_role'")).scalar() == \
+        HIVEMIND_ROLE
+    as_role = subprocess.run(
+        ["psql", url, "-v", "ON_ERROR_STOP=on", "-qtA", "-c", f"""
+         SET ROLE {HIVEMIND_ROLE};
+         SELECT lite_posts.intercept('lite', 'get_frob', '{{}}')::text;
+         SELECT lite_posts.intercept('lite', 'get_info', '{{}}')->'apps'->>'frob';"""],
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    assert as_role[-2:] == ['{"frob": 42}', "lite_ext"], as_role
+    # a registration naming a missing function is refused and changes nothing
+    for args in ("'lite_ext', 'no_such_fn', 'info', 5", "'lite_ext', 'intercept', 'no_such_fn', 5",
+                 "'lite_ext', 'info', NULL, 5"):   # info exists, but not as (TEXT, TEXT, JSONB)
+        with pytest.raises(DBAPIError, match="does not exist"):
+            session.execute(text(f"SELECT lite_posts.register_intercept_extension({args})"))
+        session.rollback()
+    assert session.execute(text("SELECT priority FROM lite_posts.intercept_extensions"
+                                " WHERE schema_name = 'lite_ext'")).scalar() == 100
+    check_extension()
+    session.execute(text("SELECT lite_posts.unregister_intercept_extension('lite_ext')"))
+    session.commit()
+    assert intercept_error(session, "lite", "get_frob", {}) == \
+        {"code": -32602, "message": "Assert Exception:unknown method: lite.get_frob"}
+    assert intercept(session, "lite", "get_profile", {"account": "did:lite:bob"}) == bob
+    info = intercept(session, "lite", "get_info", {})
+    assert info.keys() == {"version", "modes", "render_base", "apps", "methods"}, info
+    assert "get_frob" not in info["methods"] and info["apps"] == {"posts": LP}, info
 
     # ===================================================================== #
     # Phase 6: determinism across batch sizes. A gate registers, posts a marked comment
