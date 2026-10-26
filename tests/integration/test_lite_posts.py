@@ -44,6 +44,13 @@ Per-version scenarios (a gate edit = another comment_operation for the same perm
                   current at its block), the second is rejected; a retract_post sent BEFORE
                   its comment exists is rejected although the range indexes the comment.
 
+Rewards ledger (phase 7): alice's attested root posts through gate1 and gate3, its retracted
+reply, and a gate's own (unmarked) reply are voted; both nodes restart with their clocks
+past the testnet's 1-hour cashout window, so the next block pays them out. rewards gets one
+row per bridged post (hbd_value = the comment_reward_operation's total_payout_value), none
+for the gate's own post; reward_totals one row per gate; lite.get_profile carries the totals
+as stats.rewards ({} for bob); re-running the payout range changes nothing.
+
 Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemind_endpoints):
   lite_posts.intercept returns NULL for what it does not serve, renders bridge.* /
   condenser_api.* in compat mode (attribution header) and lite.* in native mode (DIDs, no
@@ -69,6 +76,7 @@ import re
 import subprocess
 import tempfile
 import time
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -1137,7 +1145,7 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert isinstance(profile["id"], int) and profile["id"] < 0, profile
     assert profile == {"id": profile["id"], "name": "did:lite:alice", "created": block_time(registered("alice")),
                        "active": block_time(last_attest), "post_count": 5, "reputation": 25, "blacklists": [],
-                       "stats": {"rank": 0, "following": 0, "followers": 0},
+                       "stats": {"rank": 0, "following": 0, "followers": 0, "rewards": {}},
                        "metadata": {"profile": {"name": "alice", "about": "Lite account (via gate1)"}}}, profile
     assert intercept(session, "lite", "get_profile", {**alice, "observer": "did:lite:bob"}) == profile
     bob = intercept(session, "lite", "get_profile", {"account": "did:lite:bob"})
@@ -1297,3 +1305,87 @@ def test_lite_posts_attestation(haf_node, record_property):
     errors = receipt_errors(session, h5)
     assert len(errors) == 2 and any("content_hash mismatch" in e for e in errors) \
         and any("retract_post: no disavowed" in e for e in errors), errors
+
+    # ===================================================================== #
+    # Phase 7: the rewards ledger. Votes on alice's attested root posts through two gates,
+    # on its retracted reply (it still pays its attester) and on a gate's own unmarked
+    # reply (no attester: not in the ledger); then both nodes restart with their clocks past
+    # the testnet's 1-hour cashout window, so the next block pays them out.
+    # ===================================================================== #
+    voter = "voter"
+    wallet.api.create_account("initminer", voter, "{}")
+    wallet.api.transfer_to_vesting("initminer", voter, tt.Asset.Test(1_000_000))   # voting mana now
+    ch_root = content_hash(session, "", TAGS[0], TITLE, BODY, TAGS)
+    wallet.api.post_comment("gate1", "p-paid", "", TAGS[0], TITLE, BODY, marked_meta("alice"))
+    wallet.api.post_comment("gate3", "p-paid3", "", TAGS[0], TITLE, BODY, marked_meta("alice"))
+    init_node.wait_number_of_blocks(2)
+    post_comment("gate1", "p-own", json.dumps({"tags": TAGS}))
+    exp = future_iso(init_node)
+    attest("alice", "gate1", "p-paid", ch_root, alice_post.public_key)
+    attest("alice", "gate3", "p-paid3", ch_root, alice_post.public_key)
+    for author, pl in (("gate1", "p-paid"), ("gate3", "p-paid3"), ("gate1", "p-retract"), ("gate1", "p-own")):
+        wallet.api.vote(voter, author, pl, 100)
+        init_node.wait_number_of_blocks(1)
+    h7 = drive()
+    assert attested_row(session, "gate1", "p-paid")["is_current"] is True
+    assert attested_row(session, "gate3", "p-paid3")["is_current"] is True
+    assert session.execute(text("SELECT count(*) FROM lite_posts.rewards")).scalar() == 0
+
+    jump = tt.OffsetTimeControl(offset="+70m")
+    init_node.restart(time_control=jump)
+    haf_node.restart(time_control=jump)
+    h7_paid = drive()
+
+    paid: dict[tuple[str, str], tuple[Decimal, int]] = {}
+    for block, body in session.execute(text(
+            "SELECT o.block_num, o.body::text FROM hive.operations_view o"
+            " JOIN hafd.operation_types t ON t.id = o.op_type_id"
+            " WHERE t.name = 'hive::protocol::comment_reward_operation' AND o.block_num > :b"), {"b": h7}):
+        v = json.loads(body)["value"]
+        tpv = v["total_payout_value"]
+        paid[(v["author"], v["permlink"])] = (Decimal(tpv["amount"]).scaleb(-tpv["precision"]), block)
+    assert paid.keys() == {("gate1", "p-paid"), ("gate3", "p-paid3"), ("gate1", "p-retract"), ("gate1", "p-own")}, paid
+    assert all(value > 0 for value, _ in paid.values()), paid
+
+    def ledger() -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
+        rows = session.execute(text(
+            "SELECT r.gateway, r.attester, r.l1_author, r.permlink, r.hbd_value, r.payout_block,"
+            "       r.payout_at = b.created_at"
+            " FROM lite_posts.rewards r JOIN hive.blocks_view b ON b.num = r.payout_block"
+            " ORDER BY r.l1_author, r.permlink")).all()
+        totals = session.execute(text(
+            "SELECT gateway, attester, hbd_total, posts, last_block FROM lite_posts.reward_totals"
+            " ORDER BY gateway, attester")).all()
+        return [tuple(r) for r in rows], [tuple(t) for t in totals]
+
+    def ledger_row(gate: str, pl: str) -> tuple[object, ...]:
+        return (gate, "alice", gate, pl, *paid[(gate, pl)], True)
+
+    rows, totals = ledger()
+    assert rows == [ledger_row("gate1", "p-paid"), ledger_row("gate1", "p-retract"), ledger_row("gate3", "p-paid3")], rows
+    gate1_total = paid[("gate1", "p-paid")][0] + paid[("gate1", "p-retract")][0]
+    gate3_total = paid[("gate3", "p-paid3")][0]
+    assert totals == [
+        ("gate1", "alice", gate1_total, 2, max(paid[("gate1", "p-paid")][1], paid[("gate1", "p-retract")][1])),
+        ("gate3", "alice", gate3_total, 1, paid[("gate3", "p-paid3")][1]),
+    ], totals
+
+    def rewards_total(gate: str, lite_name: str) -> Decimal:
+        total = session.execute(text("SELECT lite_posts.rewards_total(:g, :a)"), {"g": gate, "a": lite_name}).scalar()
+        assert isinstance(total, Decimal), total
+        return total
+
+    assert rewards_total("gate1", "alice") == gate1_total
+    assert rewards_total("gate3", "alice") == gate3_total
+    assert rewards_total("gate1", "bob") == 0
+
+    alice_profile = intercept(session, "lite", "get_profile", alice)
+    bob_profile = intercept(session, "lite", "get_profile", {"account": "did:lite:bob"})
+    assert isinstance(alice_profile, dict) and isinstance(bob_profile, dict), (alice_profile, bob_profile)
+    assert alice_profile["stats"]["rewards"] == {"gate1": float(gate1_total), "gate3": float(gate3_total)}
+    assert bob_profile["stats"]["rewards"] == {}
+
+    # the payout range again: a post pays out once, so nothing is added
+    session.execute(text("SELECT lite_posts.index_rewards(:a, :b)"), {"a": h7 + 1, "b": h7_paid})
+    session.commit()
+    assert ledger() == (rows, totals)
