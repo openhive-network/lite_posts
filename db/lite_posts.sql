@@ -180,6 +180,45 @@ AS $$
   SELECT value FROM app_config WHERE key = 'custom_json_id'
 $$;
 
+-- The rewards ledger: the author payout of every bridged post, credited to the lite account
+-- the gate posted it for, and a running total per (gateway, lite account). Public: the
+-- gateway service reads it (rewards_total) and lite.get_profile shows the totals. Outside
+-- the install block so an existing deployment gets the tables on its next install (a new
+-- table needs no ALTER; changing one later does). gateway is the gate (= l1_author); a lite
+-- account posting through several gates has one total per gate.
+DO $$
+DECLARE
+  __schema VARCHAR;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+
+  -- One row per paid-out bridged post (a post pays out once): hbd_value is the
+  -- comment_reward_operation's total_payout_value, the author's share in HBD at payout.
+  CREATE TABLE IF NOT EXISTS rewards (
+    gateway      TEXT          NOT NULL,
+    attester     TEXT          NOT NULL,
+    l1_author    TEXT          NOT NULL,
+    permlink     TEXT          NOT NULL,
+    hbd_value    NUMERIC(20,3) NOT NULL,
+    payout_block INT           NOT NULL,
+    payout_at    TIMESTAMP     NOT NULL,
+    CONSTRAINT pk_rewards PRIMARY KEY (l1_author, permlink)
+  );
+  CREATE TABLE IF NOT EXISTS reward_totals (
+    gateway    TEXT          NOT NULL,
+    attester   TEXT          NOT NULL,
+    hbd_total  NUMERIC(20,3) NOT NULL,
+    posts      INT           NOT NULL,
+    last_block INT           NOT NULL,
+    CONSTRAINT pk_reward_totals PRIMARY KEY (gateway, attester)
+  );
+  -- idempotent: a table already registered is left as it is
+  PERFORM hive.app_register_table(__schema, 'rewards', __schema);
+  PERFORM hive.app_register_table(__schema, 'reward_totals', __schema);
+END
+$$;
+CREATE INDEX IF NOT EXISTS idx_reward_totals_attester ON reward_totals (attester);
+
 -- reverse lookup for the future lite "blog"/profile (post-v1); only attested rows.
 CREATE INDEX IF NOT EXISTS idx_bridge_posts_attester ON bridge_posts (attester) WHERE attested_block IS NOT NULL;
 -- did:lite:<name>/<permlink> -> the gate's post, for DID inputs of the hivemind serving seam
@@ -337,6 +376,61 @@ AS $$
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Payout pass: every comment_reward_operation (a virtual op, in the payout block) of a
+-- bridged post in the range adds a rewards row for the attester the gate's marker named --
+-- whether the attestation is current, retracted or never made: the gate broadcast the post
+-- for that lite account and received the payout on its behalf -- and adds it to the
+-- (gateway, attester) total. A gate's own posts have no bridge_posts row and are skipped;
+-- a declined payout emits no such op. Re-running a range changes nothing: only newly
+-- inserted rows reach the totals. Curation and beneficiary shares are not the author's.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION index_rewards(_first_block INT, _last_block INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_posts, hive, hafd, public
+AS $$
+DECLARE
+  __reward_type_id SMALLINT := (SELECT id FROM hafd.operation_types
+                                WHERE name = 'hive::protocol::comment_reward_operation');
+BEGIN
+  WITH paid AS (
+    INSERT INTO rewards(gateway, attester, l1_author, permlink, hbd_value, payout_block, payout_at)
+    SELECT bp.l1_author, bp.attester, bp.l1_author, bp.permlink,
+           (ov.body_value->'total_payout_value'->>'amount')::NUMERIC
+             / power(10::NUMERIC, (ov.body_value->'total_payout_value'->>'precision')::INT),
+           ov.block_num,
+           (SELECT b.created_at FROM blocks_view b WHERE b.num = ov.block_num)
+    FROM operations_view ov                          -- context view: fork-aware
+    JOIN bridge_posts bp ON bp.l1_author = ov.body_value->>'author'
+                        AND bp.permlink  = ov.body_value->>'permlink'
+    WHERE ov.op_type_id = __reward_type_id
+      AND ov.block_num BETWEEN _first_block AND _last_block
+    ON CONFLICT (l1_author, permlink) DO NOTHING
+    RETURNING gateway, attester, hbd_value, payout_block
+  )
+  INSERT INTO reward_totals(gateway, attester, hbd_total, posts, last_block)
+  SELECT gateway, attester, sum(hbd_value), count(*), max(payout_block)
+  FROM paid
+  GROUP BY gateway, attester
+  ON CONFLICT (gateway, attester) DO UPDATE
+    SET hbd_total  = reward_totals.hbd_total + EXCLUDED.hbd_total,
+        posts      = reward_totals.posts + EXCLUDED.posts,
+        last_block = GREATEST(reward_totals.last_block, EXCLUDED.last_block);
+END
+$$;
+
+-- The attester's paid-out author rewards through the gateway, in HBD at payout (0 when none).
+CREATE OR REPLACE FUNCTION rewards_total(_gateway TEXT, _attester TEXT)
+RETURNS NUMERIC
+LANGUAGE sql
+STABLE
+SET search_path TO lite_posts, public
+AS $$
+  SELECT COALESCE((SELECT hbd_total FROM reward_totals WHERE gateway = _gateway AND attester = _attester), 0)
+$$;
+
+-- ---------------------------------------------------------------------------
 -- App callbacks — the only business logic the framework needs.
 -- ---------------------------------------------------------------------------
 
@@ -458,6 +552,9 @@ $$;
 -- attest_post that claims it, so it is indexed before that attestation is processed.
 -- The result must not depend on the range size (see index_bridge_comments and the
 -- register_gate branch of l2_apply for how a gate registered mid-range is handled).
+-- Payouts come LAST, once every bridge comment of the range is indexed (including those of
+-- a gate registered mid-range): a payout always follows its comment, so block-by-block
+-- processing has indexed the comment by then too.
 -- search_path pinned (no transaction control here) so context views / l2_* tables /
 -- callbacks resolve unqualified from a driver session as well.
 CREATE OR REPLACE PROCEDURE process_blocks(_block_range hive.blocks_range)
@@ -467,6 +564,7 @@ AS $$
 BEGIN
   PERFORM index_bridge_comments(_block_range.first_block, _block_range.last_block);
   PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block, current_schema());
+  PERFORM index_rewards(_block_range.first_block, _block_range.last_block);
 END
 $$;
 

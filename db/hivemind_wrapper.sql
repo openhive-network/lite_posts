@@ -367,7 +367,8 @@ $$;
 -- Per lite account, what lite.get_profile reports: the registration (lite_account's registry,
 -- block time from lite_account's own context, which has always processed that block), and
 -- over its current attested posts not deleted by the gate: their count, the gates that carry
--- them, and the block time of the latest attestation. `id` is app-local: -1 minus the first
+-- them, and the block time of the latest attestation; and its rewards ledger totals per
+-- gateway (HBD, paid-out author rewards; {} while none). `id` is app-local: -1 minus the first
 -- 28 bits of md5(name), stable across installs and negative, so never a hivemind account id
 -- (two lite accounts may, rarely, share one). A view so hivemind's role needs no grant on
 -- lite_account or the HAF block tables.
@@ -380,7 +381,9 @@ CREATE OR REPLACE VIEW lite_posts.lite_profiles AS
          (SELECT b.created_at FROM lite_account.blocks_view b WHERE b.num = la.created_block) AS created_at,
          (SELECT b.created_at FROM lite_posts.blocks_view b WHERE b.num = s.last_block)     AS active_at,
          s.post_count,
-         s.gates
+         s.gates,
+         COALESCE((SELECT jsonb_object_agg(rt.gateway, rt.hbd_total ORDER BY rt.gateway)
+                   FROM lite_posts.reward_totals rt WHERE rt.attester = la.name), '{}'::JSONB) AS rewards
   FROM lite_account.lite_accounts la
   CROSS JOIN LATERAL (
     SELECT count(*)::INT AS post_count,
@@ -516,7 +519,8 @@ END
 $$;
 
 -- lite.get_profile. account = did:lite:<name> (named parameters): a hivemind-shaped profile
--- from lite_profiles: reputation 25, no blacklists, follow stats 0, `active` the latest
+-- from lite_profiles: reputation 25, no blacklists, follow stats 0 and the per-gateway
+-- rewards totals, `active` the latest
 -- current attestation (the registration while there is none), metadata.profile naming the
 -- gates; an unregistered name (or any other DID) gets hivemind's "account does not exist"
 -- error. Any other account is hivemind's own profile, plus `lite: {gateway: true, pools: []}`
@@ -550,7 +554,7 @@ BEGIN
       'post_count', __lp.post_count,
       'reputation', 25,
       'blacklists', '[]'::JSONB,
-      'stats',      jsonb_build_object('rank', 0, 'following', 0, 'followers', 0),
+      'stats',      jsonb_build_object('rank', 0, 'following', 0, 'followers', 0, 'rewards', __lp.rewards),
       'metadata',   jsonb_build_object('profile', jsonb_build_object(
                       'name',  __lp.name,
                       'about', CASE WHEN __lp.gates IS NULL THEN ''
