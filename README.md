@@ -53,6 +53,35 @@ outcome is the same however blocks are batched. A gate's `delete_comment_operati
 `deleted_block` (re-creating the permlink is a new version and clears it); `retract_post`
 sets `retracted_block`.
 
+### Rewards ledger
+
+The payout of a bridged post goes to the gate (its L1 author). `lite_posts` records which
+lite account it was earned for: the block-range pass that indexes the gates' comments also
+reads the range's `comment_reward_operation` virtual ops, and for each one whose
+`(author, permlink)` is a `bridge_posts` row it adds a row to `rewards` and the amount to
+`reward_totals`:
+
+- `rewards(gateway, attester, l1_author, permlink, hbd_value, payout_block, payout_at)`, PK
+  `(l1_author, permlink)` — a post pays out once. `gateway` is the gate, `attester` the lite
+  account its marker names, `hbd_value` the op's `total_payout_value`: the author's payout in
+  HBD-equivalent at payout. Curation and beneficiary shares are not the author's and are not
+  counted; a declined payout emits no op and has no row.
+- `reward_totals(gateway, attester, hbd_total, posts, last_block)`, PK `(gateway, attester)` —
+  the running sum per gateway: a lite account posting through several gates has one total per
+  gate.
+
+The attester is credited whatever the attestation's state at payout — current, edited
+since, retracted, or never claimed: the gate broadcast the post for that lite account and
+received the payout on its behalf. A gate's own (unmarked) posts are not in the ledger.
+Both tables are registered with the HAF context, so a fork rewinds them with the rest of
+the app's state; re-running a range adds nothing (only newly inserted rows reach the
+totals). The pass runs after the range's L2 ops, so a gate registered mid-range has its
+comments indexed before their payouts are read, as block-by-block processing would.
+
+The ledger is public: the gateway service reads the tables, or
+`lite_posts.rewards_total(_gateway, _attester) RETURNS NUMERIC` (0 when none), and
+`lite.get_profile` of a lite account carries the totals as `stats.rewards`.
+
 ## Dependencies
 
 - A running **HAF** built with the l2_framework crypto C functions.
@@ -188,14 +217,15 @@ the `lite_profiles` view:
 ```json
 {"id": -123456, "name": "did:lite:<name>", "created": "<registration block time>",
  "active": "<block time of the latest current attestation>", "post_count": 5, "reputation": 25,
- "blacklists": [], "stats": {"rank": 0, "following": 0, "followers": 0},
+ "blacklists": [], "stats": {"rank": 0, "following": 0, "followers": 0, "rewards": {"<gate>": 1.234}},
  "metadata": {"profile": {"name": "<name>", "about": "Lite account (via <gate>, <gate>)"}}}
 ```
 
 `created` is the block time of the registration in `lite_account`'s registry; `active` falls
 back to it while there is no current attestation; `post_count` counts the current attested
 posts (roots and replies) the gate has not deleted, and `about` names their gates (empty
-when there are none). `id` is app-local: `-1` minus the first 28 bits of `md5(name)` —
+when there are none). `stats.rewards` is the [rewards ledger](#rewards-ledger)'s total per
+gateway, in HBD (`{}` before the first payout). `id` is app-local: `-1` minus the first 28 bits of `md5(name)` —
 stable and negative, so never a hivemind account id (two lite accounts may, rarely, share
 one). An unregistered name, or any other DID, gets hivemind's
 `[{"<account>": "account does not exist"}]`. For an L1 account it is hivemind's
@@ -303,7 +333,12 @@ path plus attester-mismatch, content-hash-mismatch, double-attest, non-disavowed
 unregistered-gate rejections, and the per-version cases: edit then re-attest, an edit nobody
 re-attests, a stale-hash re-attest, an edit that drops the marker, re-attesting the current
 version, `retract_post` (and its wrong-attester / unknown-post / wrong-signer rejections),
-and a gate delete followed by a re-post — block by block and in one batched range. The
+and a gate delete followed by a re-post — block by block and in one batched range — and
+the rewards ledger: attested posts through two gates, a retracted one and a gate's own post
+voted and paid out — both nodes restarted with a libfaketime clock past the testnet's 1-hour
+cashout window — (rows, totals, `rewards_total`, `stats.rewards`) and a re-run of the payout
+range. A fork rewinding a payout is left to HAF's table registration: the single-witness
+harness cannot fork. The
 hivemind serving seam is checked against a stubbed `hivemind_endpoints` (no synced hivemind
 in CI): every intercepted method in both modes, DID input translation and its errors, a
 grayed gate's attested posts in `created` (scopes, limit, cursor, the reputation mute), a
@@ -330,6 +365,11 @@ LITE_ACCOUNT_DIR=/path/to/lite_account \
   gate comment, tracking its latest version; `attested_*` set when claimed.
 - `bridge_post_versions(l1_author, permlink, comment_op_id, comment_block, content_hash)` —
   every indexed version, for checking an attestation against the version current at its block.
+- `rewards(gateway, attester, l1_author, permlink, hbd_value, payout_block, payout_at)` and
+  `reward_totals(gateway, attester, hbd_total, posts, last_block)` — the
+  [rewards ledger](#rewards-ledger). Created outside the install block, so installing over an
+  existing deployment adds them (an existing table is left as it is: changing one needs an
+  in-place `ALTER`).
 - `attested_posts` (view) — the stable read surface for hivemind: one row per attested post
   with `is_current`, `retracted_block` and `deleted_block`.
 
