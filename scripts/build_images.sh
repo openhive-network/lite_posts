@@ -25,7 +25,8 @@ print_help () {
 cat <<-EOF
   Usage: $0 [OPTION]...
 
-  Builds the lite-posts Docker image.
+  Builds the lite-posts Docker image and the openapi-spec image (openapi/lite-api.json
+  served at /openapi.json).
   OPTIONS:
     --push                 Push built image to registry
     --tag=TAG_NAME         Name of tag used for the image
@@ -71,12 +72,14 @@ export DOCKER_BUILDKIT=1
 # Push under THIS project's own container registry. $CI_REGISTRY_IMAGE is the
 # predefined registry path for the current project (registry.gitlab.syncad.com/efrias/
 # lite_posts now, .../hive/lite-posts once moved) -- the only path the CI job token
-# may push to. The '/lite-posts' leaf matches publish_images' PUBLISH_IMAGES. Falls
-# back to the eventual hive path for local builds.
+# may push to. The '/lite-posts' leaf matches publish_images' PUBLISH_IMAGES; the spec
+# image is the '/openapi-spec' leaf. Falls back to the eventual hive path for local builds.
 if [ -n "${CI_REGISTRY_IMAGE:-}" ]; then
   REGISTRY="${CI_REGISTRY_IMAGE}/lite-posts"
+  SPEC_REGISTRY="${CI_REGISTRY_IMAGE}/openapi-spec"
 else
   REGISTRY="registry.gitlab.syncad.com/hive/lite-posts"
+  SPEC_REGISTRY="registry.gitlab.syncad.com/hive/lite_posts/openapi-spec"
 fi
 
 # Try to pull latest image for cache
@@ -109,23 +112,38 @@ if [ -z "$IMAGE_REVISION" ] || [ -z "$IMAGE_VERSION" ]; then
   exit 1
 fi
 
-if [ -n "${PUSH:-}" ]; then
-  docker push "${REGISTRY}:${TAG}"
-  echo "Pushed image tag ${TAG}"
+# Build the OpenAPI spec image (haf_api_node's Swagger UI reads it at /openapi.json)
+echo "Building openapi-spec..."
+docker build \
+  --build-arg BUILD_TIME="$BUILD_TIME" \
+  --build-arg GIT_COMMIT_SHA="$GIT_COMMIT_SHA" \
+  -t "${SPEC_REGISTRY}:${TAG}" \
+  "${SCRIPTPATH}/../openapi"
 
-  # Add 'latest' tag on develop branch
+echo "Built openapi-spec image tag ${TAG}"
+
+# push_image IMAGE: push IMAGE:TAG, plus 'latest' on the default branch and the tag name
+# on protected tags
+push_image () {
+  docker push "$1:${TAG}"
+  echo "Pushed $1:${TAG}"
+
   if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-develop}" ]; then
-    echo "Tagging with 'latest' for develop branch..."
-    docker tag "${REGISTRY}:${TAG}" "${REGISTRY}:latest"
-    docker push "${REGISTRY}:latest"
+    echo "Tagging $1 with 'latest' for the default branch..."
+    docker tag "$1:${TAG}" "$1:latest"
+    docker push "$1:latest"
     echo "Pushed 'latest' tag"
   fi
 
-  # Add version tag on protected tags
   if [ -n "${CI_COMMIT_TAG:-}" ] && [ "${CI_COMMIT_REF_PROTECTED:-}" = "true" ]; then
-    echo "Tagging with version tag '${CI_COMMIT_TAG}'..."
-    docker tag "${REGISTRY}:${TAG}" "${REGISTRY}:${CI_COMMIT_TAG}"
-    docker push "${REGISTRY}:${CI_COMMIT_TAG}"
+    echo "Tagging $1 with version tag '${CI_COMMIT_TAG}'..."
+    docker tag "$1:${TAG}" "$1:${CI_COMMIT_TAG}"
+    docker push "$1:${CI_COMMIT_TAG}"
     echo "Pushed version tag '${CI_COMMIT_TAG}'"
   fi
+}
+
+if [ -n "${PUSH:-}" ]; then
+  push_image "${REGISTRY}"
+  push_image "${SPEC_REGISTRY}"
 fi

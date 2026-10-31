@@ -25,7 +25,7 @@ the exit code is the verdict.
 
 | Step | What |
 |---|---|
-| `static` | `shellcheck` on every `*.sh` (CI's `lint_bash_scripts`, but failing on findings); `sqlfluff lint` over `db/` and `tests/`, report-only as CI's `lint_sql_scripts` is (a skipped case names the count, `sql-lint.json` has the findings) |
+| `static` | `shellcheck` on every `*.sh` (CI's `lint_bash_scripts`, but failing on findings); `scripts/check_openapi.py` (CI's `check_openapi_spec`: `openapi/lite-api.json` valid OpenAPI, naming exactly the `lite.*` methods served); `sqlfluff lint` over `db/` and `tests/`, report-only as CI's `lint_sql_scripts` is (a skipped case names the count, `sql-lint.json` has the findings) |
 | `install` | the l2_framework and lite_account baked into the image (`/l2_framework/scripts/install_app.sh`, `/lite_account/scripts/install_app.sh`), then `scripts/install_app.sh`, into the image's HAF database; then the app once more: a reinstall (what a haf_api_node `up` does) must find the context and skip. The app install includes the hivemind serving seam (`db/hivemind_wrapper.sql`), which must install without hivemind; a third run with `--hivemind-role` naming a missing role must warn, not fail |
 | `e2e` | `tests/integration/test_lite_posts.py` under HAF's test-tools harness, as `scripts/run_e2e_test.sh` runs it in CI (it spins its own hived testnet and database, installs the framework, lite_account and the app) → `e2e.xml` |
 
@@ -46,7 +46,7 @@ Every suite runs in the digest-pinned
 `registry.gitlab.syncad.com/hive/lite_posts/aidev-tests` image of
 `runtime/Dockerfile`, as `docker run --network none --user 1000:1000 -v <workspace>:/work`:
 the HAF **testnet** image (its PostgreSQL, hive_fork_manager with the L2 primitives,
-hived) with the entrypoint cleared, plus git, shellcheck, sqlfluff, rfc8785, psycopg,
+hived) with the entrypoint cleared, plus git, shellcheck, sqlfluff, rfc8785, psycopg, openapi-spec-validator,
 poetry, the HAF test-tools harness (a HAF checkout at the image's commit under
 `/haf_src`, its `tests/integration/haf-local-tools` env installed) and the two apps
 this one installs on (`/l2_framework` and `/lite_account`: hive/l2_framework and

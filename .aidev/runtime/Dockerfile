@@ -7,7 +7,7 @@
 #
 # On top of the base, what scripts/run_e2e_test.sh installs into the container at run
 # time (the suites run with --network none, so it has to be here): git, shellcheck,
-# sqlfluff (CI's lint_sql_scripts, at a release that runs on the image's Python 3.14), rfc8785 + psycopg (tests/jcs), pipx + poetry and the
+# sqlfluff (CI's lint_sql_scripts, at a release that runs on the image's Python 3.14), rfc8785 + psycopg (tests/jcs), openapi-spec-validator (scripts/check_openapi.py), pipx + poetry and the
 # HAF test-tools harness (haf_src/tests/integration/haf-local-tools) of the HAF commit
 # the base image was built from, installed as the image's `hived` user (uid 1000, the
 # uid AIDEV runs the container as) — and the l2_framework and lite_account checkouts the e2e installs first
@@ -23,6 +23,7 @@ ARG L2_FRAMEWORK_COMMIT=bfe78bb3db7b4f1e0f10ae0d080437cc6af71d79
 ARG LITE_ACCOUNT_COMMIT=e36a7728d7c48317c85006e85016c3ebf9fbf052
 ARG POETRY_VERSION=2.1.3
 ARG SQLFLUFF_VERSION=4.4.0
+ARG OPENAPI_SPEC_VALIDATOR_VERSION=0.9.0
 
 USER root
 # The base image's pip is pointed at an internal cache (pypi-cache.syncad.com) that
@@ -32,6 +33,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git shellcheck \
     && rm -rf /var/lib/apt/lists/* \
     && python3.14 -m pip install -q --break-system-packages "sqlfluff==${SQLFLUFF_VERSION}" rfc8785 "psycopg[binary]" \
+       "openapi-spec-validator==${OPENAPI_SPEC_VALIDATOR_VERSION}" \
     && mkdir /haf_src /l2_framework /lite_account && chown hived:users /haf_src /l2_framework /lite_account
 
 # The suites reach PostgreSQL over localhost TCP as haf_admin (test-tools' DB_URL);
