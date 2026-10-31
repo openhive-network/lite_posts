@@ -164,8 +164,12 @@ BEGIN
   VALUES ('custom_json_id', COALESCE(NULLIF(current_setting('custom.app_id', true), ''), __schema))
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 
-  -- index to find our custom_jsons quickly
-  PERFORM hive.create_custom_json_type_index(ARRAY[(SELECT value FROM app_config WHERE key = 'custom_json_id')]);
+  -- Partial index on hafd.operations for our custom_jsons. Only registered here: hived's
+  -- index controller builds it CONCURRENTLY (so the install never holds the lock hived's
+  -- writer needs), and an id with no operations yet is kept until its type appears.
+  PERFORM hive.register_custom_json_type_index(
+    __schema, ARRAY[(SELECT value FROM app_config WHERE key = 'custom_json_id')]
+  );
 END
 $$;
 
