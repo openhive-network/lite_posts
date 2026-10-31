@@ -970,6 +970,10 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert info["modes"] == ["compat", "native"] and info["render_base"] == "https://hive.blog", info
     assert info["apps"] == {"posts": LP}, info
     assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile"], info
+    # every method the node lists is documented in the OpenAPI spec
+    spec_paths = json.loads((REPO_ROOT / "openapi" / "lite-api.json").read_text())["paths"]
+    assert isinstance(info, dict), info
+    assert {f"/lite/{m}" for m in info["methods"]} <= spec_paths.keys(), info
     assert intercept_error(session, "lite", "get_info", {"x": 1})["message"] == \
         "Assert Exception:got an unexpected keyword argument 'x'"
     assert intercept_error(session, "lite", "no_such_method", {}) == \

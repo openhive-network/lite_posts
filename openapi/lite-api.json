@@ -1,0 +1,1580 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Lite API",
+    "version": "1.0.0",
+    "description": "The `lite.*` JSON-RPC family: posts that gates (L1 accounts) broadcast on behalf of lite accounts, attributed to the lite account (`did:lite:<name>`), and the lite accounts' social graph. Served by hivemind's PostgREST through `lite_posts.intercept` (hive/lite_posts) and, when installed, the `lite_social` extension (hive/lite_social).\n\nEach path `/lite/<method>` is the JSON-RPC method `lite.<method>`: the request body is the call's `params` object and the response is its `result`; errors are hivemind's JSON-RPC error objects. `lite.get_info` lists the methods a node serves.\n\nEvery method renders in **native** mode: Native mode (`lite.*`): an attested post's `author` is `did:lite:<name>` instead of the gate (the L1 account that broadcast it), its `author_reputation` is `25`, and the gate's reputation verdicts are dropped (`MUTED_REPUTATION` (3) leaves `stats.muted_reasons`, `reputation-0` / `reputation-1` leave `blacklists`, `stats.gray` stays `true` only while another mute reason remains). Only a current attestation counts: a post the gate edited after the lite account attested it is hivemind's output unchanged. The same methods under `bridge.*` / `condenser_api.*` (compat mode) are hivemind's API."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "name": "lite_posts",
+      "description": "lite_posts' own methods: attested posts and lite profiles."
+    },
+    {
+      "name": "lite_social",
+      "description": "Served when the lite_social extension is installed: follows, mutes, communities, notifications."
+    }
+  ],
+  "paths": {
+    "/lite/get_discussion": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "A post and its replies, rendered in native mode.",
+        "description": "`bridge.get_discussion`'s parameters and result. `author` may be `did:lite:<name>`: with `permlink` it resolves to the gate of the lite account's current attested post (none: `lite post not found: did:lite:<name>/<permlink>`). Result keys and `replies` entries of attested posts are `did:lite:<name>/<permlink>`.",
+        "operationId": "get_discussion",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_discussion_params"
+              },
+              "example": {
+                "author": "did:lite:brave-otter-4823",
+                "permlink": "hello-world"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_discussion`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Discussion"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_post": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "One post, rendered in native mode.",
+        "description": "`bridge.get_post`'s parameters and result. `author` may be `did:lite:<name>` (resolved as in `get_discussion`).",
+        "operationId": "get_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_post_params"
+              },
+              "example": {
+                "author": "did:lite:brave-otter-4823",
+                "permlink": "hello-world"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_post`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_ranked_posts": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "Ranked posts, rendered in native mode.",
+        "description": "`bridge.get_ranked_posts`'s parameters and result. `sort=created` puts back the current attested posts of grayed gates, which hivemind's `created` selection drops (global and tag scope). `start_author` may be `did:lite:<name>`. With lite_social installed, `tag=my` with a `did:lite:` observer selects over the DID's community subscriptions (sorts `created`, `trending`, `hot`, `payout`).",
+        "operationId": "get_ranked_posts",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_ranked_posts_params"
+              },
+              "example": {
+                "sort": "created",
+                "tag": "",
+                "limit": 10
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_ranked_posts`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Posts"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_account_posts": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "An account's posts, rendered in native mode.",
+        "description": "`bridge.get_account_posts`'s parameters and result. With `account=did:lite:<name>`: the lite author's current attested posts, newest first: `posts` (roots), `comments` (replies) or `replies` (replies to them, by anyone); `blog` and `feed` need lite_social (without it: `lite account blogs/feeds need lite social`); `include_own` and `community` are rejected. An unregistered lite name gets `Account did:lite:<name> does not exist`. With lite_social installed: `blog` lists the lite author's attested root posts and reblogs (`reblogged_by`), `feed` the posts of the identities the DID follows, and an L1 account's `feed` also has the lite accounts it follows.",
+        "operationId": "get_account_posts",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_account_posts_params"
+              },
+              "example": {
+                "sort": "posts",
+                "account": "did:lite:brave-otter-4823",
+                "limit": 20
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_account_posts`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Posts"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_profile": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "A lite account's profile, or an L1 account's.",
+        "description": "`bridge.get_profile`'s parameters. `account=did:lite:<name>`: the lite account's profile (unregistered, or any other DID: `[{\"<account>\": \"account does not exist\"}]`). An L1 account: hivemind's profile, plus `lite: {gateway: true, pools: []}` for a registered gate. With lite_social installed, a lite profile's `metadata.profile` is its `set_profile` profile and `stats.followers` / `stats.following` its lite follows.",
+        "operationId": "get_profile",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_profile_params"
+              },
+              "example": {
+                "account": "did:lite:brave-otter-4823"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_profile`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Profile"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_info": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "Capability probe: version, modes, apps and the `lite.*` methods this node serves.",
+        "description": "Takes no parameters (any key is an unexpected keyword).",
+        "operationId": "get_info",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_info_params"
+              },
+              "example": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_info`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_followers": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "Who follows (mutes, blacklists, ...) `account`.",
+        "description": "A DID's list comes from lite_social alone, every name a DID; an L1 account's is hivemind's merged with the lite edges toward / from it, by name.",
+        "operationId": "get_followers",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_followers_params"
+              },
+              "example": {
+                "account": "did:lite:brave-otter-4823",
+                "type": "blog",
+                "limit": 10
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_followers`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FollowEntry"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_following": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "Whom `account` follows (mutes, blacklists, ...).",
+        "description": "A DID's list comes from lite_social alone, every name a DID; an L1 account's is hivemind's merged with the lite edges toward / from it, by name.",
+        "operationId": "get_following",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_following_params"
+              },
+              "example": {
+                "account": "did:lite:brave-otter-4823",
+                "type": "blog",
+                "limit": 10
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_following`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FollowEntry"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_follow_count": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "Follower and following counts.",
+        "description": "A DID: its lite counts; an L1 account: hivemind's plus its lite follows.",
+        "operationId": "get_follow_count",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_follow_count_params"
+              },
+              "example": {
+                "account": "did:lite:brave-otter-4823"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_follow_count`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FollowCount"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/list_subscribers": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "A community's subscribers, L1 and lite.",
+        "description": "hivemind's subscribers plus the community's lite subscribers, with their lite role (`guest` when none), by name.",
+        "operationId": "list_subscribers",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/list_subscribers_params"
+              },
+              "example": {
+                "community": "hive-123456",
+                "limit": 20
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.list_subscribers`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Subscriber"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/list_all_subscriptions": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "A lite account's community subscriptions.",
+        "description": "For `did:lite:<name>`: its subscriptions; an L1 account: hivemind's.",
+        "operationId": "list_all_subscriptions",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/list_all_subscriptions_params"
+              },
+              "example": {
+                "account": "did:lite:brave-otter-4823"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.list_all_subscriptions`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Subscription"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_community": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "A community, with a lite observer's context.",
+        "description": "hivemind's community; for a `did:lite:` observer, `context.role` / `context.subscribed` come from lite_social.",
+        "operationId": "get_community",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_community_params"
+              },
+              "example": {
+                "name": "hive-123456",
+                "observer": "did:lite:brave-otter-4823"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_community`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Community"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/list_community_roles": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "A community's roles, L1 and lite.",
+        "description": "hivemind's roles plus the community's lite roles, by role then name.",
+        "operationId": "list_community_roles",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/list_community_roles_params"
+              },
+              "example": {
+                "community": "hive-123456"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.list_community_roles`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CommunityRole"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/account_notifications": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "An account's notifications, L1 and lite.",
+        "description": "hivemind's parameters and 90-day window. A DID: its lite notifications (`follow`, `reblog`, `reply`, `mention`, `vote`); an L1 account: hivemind's merged with the lite notifications to `did:hive:<account>`, by id (= date) descending.",
+        "operationId": "account_notifications",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/account_notifications_params"
+              },
+              "example": {
+                "account": "did:lite:brave-otter-4823",
+                "limit": 10
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.account_notifications`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Notification"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/unread_notifications": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "An account's read marker and unread count.",
+        "description": "A DID: its `set_last_read` date (else its registration time) and its notifications after it; an L1 account: hivemind's answer plus the lite notifications to `did:hive:<account>` after hivemind's `lastread`.",
+        "operationId": "unread_notifications",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/unread_notifications_params"
+              },
+              "example": {
+                "account": "did:lite:brave-otter-4823"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.unread_notifications`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnreadNotifications"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/lookup_accounts": {
+      "post": {
+        "tags": [
+          "lite_social"
+        ],
+        "summary": "Registered lite account names by prefix.",
+        "description": "The registered lite names starting with `prefix` (a `did:lite:` prefix is accepted), as DIDs, by name.",
+        "operationId": "lookup_accounts",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/lookup_accounts_params"
+              },
+              "example": {
+                "prefix": "brave",
+                "limit": 10
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.lookup_accounts`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Identity"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Identity": {
+        "type": "string",
+        "description": "An L1 account name, or a lite account as `did:lite:<name>`.",
+        "examples": [
+          "did:lite:brave-otter-4823"
+        ]
+      },
+      "Post": {
+        "type": "object",
+        "description": "hivemind's `bridge` post object, rendered in native mode. Native mode (`lite.*`): an attested post's `author` is `did:lite:<name>` instead of the gate (the L1 account that broadcast it), its `author_reputation` is `25`, and the gate's reputation verdicts are dropped (`MUTED_REPUTATION` (3) leaves `stats.muted_reasons`, `reputation-0` / `reputation-1` leave `blacklists`, `stats.gray` stays `true` only while another mute reason remains). Only a current attestation counts: a post the gate edited after the lite account attested it is hivemind's output unchanged.",
+        "properties": {
+          "post_id": {
+            "type": "integer",
+            "description": "hivemind's post id."
+          },
+          "author": {
+            "type": "string",
+            "description": "The post's author: `did:lite:<name>` for a current attested post, else the L1 account.",
+            "examples": [
+              "did:lite:brave-otter-4823"
+            ]
+          },
+          "permlink": {
+            "type": "string",
+            "description": "The permlink (the gate's permlink for an attested post)."
+          },
+          "category": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "json_metadata": {
+            "type": "object"
+          },
+          "created": {
+            "type": "string",
+            "description": "Block time, `YYYY-MM-DDTHH:MM:SS`."
+          },
+          "updated": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "children": {
+            "type": "integer"
+          },
+          "net_rshares": {
+            "type": "integer"
+          },
+          "is_paidout": {
+            "type": "boolean"
+          },
+          "payout_at": {
+            "type": "string"
+          },
+          "payout": {
+            "type": "number"
+          },
+          "pending_payout_value": {
+            "type": "string"
+          },
+          "author_payout_value": {
+            "type": "string"
+          },
+          "curator_payout_value": {
+            "type": "string"
+          },
+          "promoted": {
+            "type": "string"
+          },
+          "replies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "In a `get_discussion` result: the keys of the replies, `did:lite:<name>/<permlink>` for attested ones."
+          },
+          "active_votes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "author_reputation": {
+            "type": "number",
+            "description": "`25` for a lite author: no L1 reputation backs it."
+          },
+          "stats": {
+            "type": "object",
+            "properties": {
+              "hide": {
+                "type": "boolean"
+              },
+              "gray": {
+                "type": "boolean"
+              },
+              "total_votes": {
+                "type": "integer"
+              },
+              "flag_weight": {
+                "type": "number"
+              },
+              "is_pinned": {
+                "type": "boolean"
+              },
+              "muted_reasons": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "description": "hivemind's codes 0-4; with lite_social installed, `16` (`MUTED_LITE_COMMUNITY`) for a lite author's post muted by the community's mods, or by its lite role."
+              }
+            }
+          },
+          "beneficiaries": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "max_accepted_payout": {
+            "type": "string"
+          },
+          "percent_hbd": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          },
+          "blacklists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "community": {
+            "type": "string"
+          },
+          "community_title": {
+            "type": "string"
+          },
+          "author_role": {
+            "type": "string"
+          },
+          "author_title": {
+            "type": "string"
+          },
+          "parent_author": {
+            "type": "string",
+            "description": "`did:lite:<name>` when the parent is itself a current attested post known to the result."
+          },
+          "parent_permlink": {
+            "type": "string"
+          },
+          "reblogged_by": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Identity"
+            },
+            "description": "Blog and feed entries: who put the post there (lite_social)."
+          }
+        },
+        "required": [
+          "author",
+          "permlink"
+        ],
+        "additionalProperties": true
+      },
+      "Posts": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/Post"
+        }
+      },
+      "Discussion": {
+        "type": "object",
+        "description": "hivemind's discussion map, keyed `<author>/<permlink>`; an attested post's key is `did:lite:<name>/<permlink>`.",
+        "additionalProperties": {
+          "$ref": "#/components/schemas/Post"
+        },
+        "examples": [
+          {
+            "did:lite:brave-otter-4823/hello-world": {
+              "author": "did:lite:brave-otter-4823",
+              "permlink": "hello-world",
+              "author_reputation": 25,
+              "replies": []
+            }
+          }
+        ]
+      },
+      "Profile": {
+        "type": "object",
+        "description": "For `did:lite:<name>`: a hivemind-shaped profile of the lite account. For an L1 account: hivemind's `bridge.get_profile`, plus `lite: {gateway: true, pools: []}` when the account is a registered gate.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "App-local for a lite account: `-1` minus the first 28 bits of `md5(name)`, negative, never a hivemind id."
+          },
+          "name": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "created": {
+            "type": "string",
+            "description": "Lite account: the block time of its registration."
+          },
+          "active": {
+            "type": "string",
+            "description": "Lite account: the block time of its latest current attestation (its registration while there is none)."
+          },
+          "post_count": {
+            "type": "integer",
+            "description": "Lite account: its current attested posts the gate has not deleted."
+          },
+          "reputation": {
+            "type": "number",
+            "description": "`25` for a lite account."
+          },
+          "blacklists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "stats": {
+            "type": "object",
+            "properties": {
+              "rank": {
+                "type": "integer"
+              },
+              "following": {
+                "type": "integer",
+                "description": "From lite_social when installed, else 0."
+              },
+              "followers": {
+                "type": "integer",
+                "description": "From lite_social when installed, else 0."
+              },
+              "rewards": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                },
+                "description": "Lite account: the rewards ledger's total per gateway, in HBD (`{}` before the first payout)."
+              }
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "properties": {
+              "profile": {
+                "type": "object",
+                "description": "Lite account: `{name, about}` naming its gates; with lite_social, its `set_profile` profile when set."
+              }
+            }
+          },
+          "lite": {
+            "type": "object",
+            "description": "L1 account that is a registered gate.",
+            "properties": {
+              "gateway": {
+                "type": "boolean",
+                "const": true
+              },
+              "pools": {
+                "type": "array",
+                "items": {}
+              }
+            }
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": true,
+        "examples": [
+          {
+            "id": -123456,
+            "name": "did:lite:brave-otter-4823",
+            "created": "2026-10-01T12:00:00",
+            "active": "2026-10-20T08:30:00",
+            "post_count": 5,
+            "reputation": 25,
+            "blacklists": [],
+            "stats": {
+              "rank": 0,
+              "following": 0,
+              "followers": 0,
+              "rewards": {
+                "gate-one": 1.234
+              }
+            },
+            "metadata": {
+              "profile": {
+                "name": "brave-otter-4823",
+                "about": "Lite account (via gate-one)"
+              }
+            }
+          }
+        ]
+      },
+      "Info": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string",
+            "description": "lite_posts' commit (8-char short sha), `unknown` when not recorded."
+          },
+          "modes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "compat",
+                "native"
+              ]
+            }
+          },
+          "render_base": {
+            "type": "string",
+            "description": "Base URL of the compat-mode attribution header's \"view properly\" link."
+          },
+          "apps": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "custom_json id of each app: `posts` (lite_posts), `social` (lite_social), ..."
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The `lite.*` methods this node serves: lite_posts' and every registered extension's."
+          },
+          "extensions": {
+            "type": "array",
+            "description": "Registered extensions; absent while none is.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "schema": {
+                  "type": "string"
+                },
+                "version": {}
+              }
+            }
+          }
+        },
+        "required": [
+          "version",
+          "modes",
+          "render_base",
+          "apps",
+          "methods"
+        ],
+        "examples": [
+          {
+            "version": "1a2b3c4d",
+            "modes": [
+              "compat",
+              "native"
+            ],
+            "render_base": "https://hive.blog",
+            "apps": {
+              "posts": "lite_posts"
+            },
+            "methods": [
+              "get_discussion",
+              "get_post",
+              "get_ranked_posts",
+              "get_account_posts",
+              "get_profile"
+            ]
+          }
+        ]
+      },
+      "FollowEntry": {
+        "type": "object",
+        "properties": {
+          "follower": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "following": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "what": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "follower",
+          "following",
+          "what"
+        ]
+      },
+      "FollowCount": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "follower_count": {
+            "type": "integer"
+          },
+          "following_count": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "account",
+          "follower_count",
+          "following_count"
+        ]
+      },
+      "Subscriber": {
+        "type": "array",
+        "description": "`[name, role, title, subscribed_at]`.",
+        "prefixItems": [
+          {
+            "$ref": "#/components/schemas/Identity"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        ]
+      },
+      "Subscription": {
+        "type": "array",
+        "description": "`[community, title, role, role title]`.",
+        "prefixItems": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "CommunityRole": {
+        "type": "array",
+        "description": "`[name, role, title]`.",
+        "prefixItems": [
+          {
+            "$ref": "#/components/schemas/Identity"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "Community": {
+        "type": "object",
+        "description": "hivemind's `bridge.get_community` object; for a `did:lite:` observer, `context` comes from lite_social.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "context": {
+            "type": "object",
+            "properties": {
+              "role": {
+                "type": "string"
+              },
+              "subscribed": {
+                "type": "boolean"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "Notification": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "integer"
+            ],
+            "description": "hivemind's time-ordered id; lite types use ids 44, 46-49 so the two never collide."
+          },
+          "type": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer"
+          },
+          "date": {
+            "type": "string"
+          },
+          "msg": {
+            "type": "string",
+            "description": "e.g. `@did:lite:<name> replied to your post`."
+          },
+          "url": {
+            "type": "string",
+            "description": "The post (`@did:lite:<attester>/<permlink>` for an attested post) or, for a follow, the source's profile."
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "score",
+          "date",
+          "msg",
+          "url"
+        ]
+      },
+      "UnreadNotifications": {
+        "type": "object",
+        "properties": {
+          "lastread": {
+            "type": "string"
+          },
+          "unread": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lastread",
+          "unread"
+        ]
+      },
+      "get_discussion_params": {
+        "type": "object",
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "permlink": {
+            "type": "string"
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "author",
+          "permlink"
+        ]
+      },
+      "get_post_params": {
+        "type": "object",
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "permlink": {
+            "type": "string"
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "author",
+          "permlink"
+        ]
+      },
+      "get_ranked_posts_params": {
+        "type": "object",
+        "properties": {
+          "sort": {
+            "type": "string",
+            "enum": [
+              "trending",
+              "hot",
+              "created",
+              "promoted",
+              "payout",
+              "payout_comments",
+              "muted"
+            ]
+          },
+          "start_author": {
+            "type": "string",
+            "description": "Cursor: the author of the last row of the previous page, as rendered (a DID for an attested post)."
+          },
+          "start_permlink": {
+            "type": "string",
+            "description": "Cursor: the permlink of the last row of the previous page."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size, 1..hivemind's maximum.",
+            "default": 20,
+            "minimum": 1
+          },
+          "tag": {
+            "type": "string",
+            "description": "A tag, a community (`hive-NNNN`), `my`, or empty for all."
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          },
+          "muted_reasons_filter": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "truncate_body": {
+            "type": "integer",
+            "description": "Truncate `body` to this many characters (0: no truncation).",
+            "default": 0,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sort"
+        ]
+      },
+      "get_account_posts_params": {
+        "type": "object",
+        "properties": {
+          "sort": {
+            "type": "string",
+            "enum": [
+              "blog",
+              "feed",
+              "posts",
+              "comments",
+              "replies",
+              "payout"
+            ]
+          },
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "start_author": {
+            "type": "string",
+            "description": "Cursor: the author of the last row of the previous page, as rendered (a DID for an attested post)."
+          },
+          "start_permlink": {
+            "type": "string",
+            "description": "Cursor: the permlink of the last row of the previous page."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size, 1..hivemind's maximum.",
+            "default": 20,
+            "minimum": 1
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          },
+          "truncate_body": {
+            "type": "integer",
+            "description": "Truncate `body` to this many characters (0: no truncation).",
+            "default": 0,
+            "minimum": 0
+          },
+          "include_own": {
+            "type": "boolean"
+          },
+          "community": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sort",
+          "account"
+        ]
+      },
+      "get_profile_params": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "account"
+        ]
+      },
+      "get_info_params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "get_followers_params": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "start": {
+            "type": "string",
+            "description": "Cursor: the last name of the previous page (a DID accepted)."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "blog",
+              "ignore",
+              "blacklisted",
+              "follow_blacklist",
+              "follow_muted"
+            ],
+            "default": "blog",
+            "description": "`blog` follows, `ignore` mutes, `blacklisted`, `follow_blacklist`, `follow_muted`."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size.",
+            "default": 1000,
+            "minimum": 1,
+            "maximum": 1000
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "account"
+        ]
+      },
+      "get_following_params": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "start": {
+            "type": "string",
+            "description": "Cursor: the last name of the previous page (a DID accepted)."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "blog",
+              "ignore",
+              "blacklisted",
+              "follow_blacklist",
+              "follow_muted"
+            ],
+            "default": "blog",
+            "description": "`blog` follows, `ignore` mutes, `blacklisted`, `follow_blacklist`, `follow_muted`."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size.",
+            "default": 1000,
+            "minimum": 1,
+            "maximum": 1000
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "account"
+        ]
+      },
+      "get_follow_count_params": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "account"
+        ]
+      },
+      "list_subscribers_params": {
+        "type": "object",
+        "properties": {
+          "community": {
+            "type": "string",
+            "description": "`hive-NNNN`."
+          },
+          "last": {
+            "type": "string",
+            "description": "Cursor: the last name of the previous page."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size.",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "community"
+        ]
+      },
+      "list_all_subscriptions_params": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "account"
+        ]
+      },
+      "get_community_params": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "`hive-NNNN`."
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ]
+      },
+      "list_community_roles_params": {
+        "type": "object",
+        "properties": {
+          "community": {
+            "type": "string",
+            "description": "`hive-NNNN`."
+          },
+          "last": {
+            "type": "string",
+            "description": "Cursor: the last name of the previous page."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size.",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "community"
+        ]
+      },
+      "account_notifications_params": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "min_score": {
+            "type": "integer",
+            "description": "Minimum score.",
+            "default": 25,
+            "minimum": 0,
+            "maximum": 100
+          },
+          "last_id": {
+            "type": "integer",
+            "description": "Cursor: the last id of the previous page (exclusive)."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size.",
+            "default": 100,
+            "minimum": 1,
+            "maximum": 100
+          },
+          "type": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Notification type names to keep."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "account"
+        ]
+      },
+      "unread_notifications_params": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "min_score": {
+            "type": "integer",
+            "description": "Minimum score.",
+            "default": 25,
+            "minimum": 0,
+            "maximum": 100
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "account"
+        ]
+      },
+      "lookup_accounts_params": {
+        "type": "object",
+        "properties": {
+          "prefix": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size.",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 50
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "x-envelope": "jsonrpc-2.0"
+}

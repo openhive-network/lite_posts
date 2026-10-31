@@ -97,6 +97,15 @@ lint_sql_scripts:
     paths:
     - sql-lint.yaml
 
+# openapi/lite-api.json is valid OpenAPI and documents exactly the lite.* methods served
+# (scripts/check_openapi.py; AIDEV's static step runs it too).
+check_openapi_spec:
+  extends: .lint_job
+  image: python:3.14-slim
+  script:
+  - python3 -m pip install -q "openapi-spec-validator==0.9.0"
+  - python3 scripts/check_openapi.py
+
 # Lite-posts testnet integration test (scripts/run_e2e_test.sh) under the test-tools
 # harness against a testnet HAF: install the framework + lite_account + lite_posts, have
 # a gate self-register, post marked/unmarked comments, register lite accounts, attest,
@@ -151,8 +160,10 @@ test_e2e_test_namespace:
     LITE_POSTS_APP_ID: "lite_posts_test"
 
 # App image (install_app | process_blocks entrypoints), same pattern as l2_framework:
-# <registry>/<project>/lite-posts:<short sha>, plus :latest on the default branch and the tag
-# name on protected tags.
+# <registry>/<project>/lite-posts:<short sha>, and the OpenAPI spec image (nginx serving
+# openapi/lite-api.json at /openapi.json, for haf_api_node's Swagger UI):
+# <registry>/<project>/openapi-spec:<short sha>; each plus :latest on the default branch and
+# the tag name on protected tags.
 build_images:
   extends: .docker_image_builder_job_template
   stage: build

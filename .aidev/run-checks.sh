@@ -6,8 +6,10 @@
 #
 #   .aidev/run-checks.sh <suite> <step>...
 #
-#   - static   shellcheck over every *.sh (fails on findings); sqlfluff over the SQL,
-#              report-only as CI's lint_sql_scripts is (a skipped case naming the count)
+#   - static   shellcheck over every *.sh (fails on findings); scripts/check_openapi.py
+#              (openapi/lite-api.json valid and naming exactly the lite.* methods served);
+#              sqlfluff over the SQL, report-only as CI's lint_sql_scripts is (a skipped
+#              case naming the count)
 #   - install  the l2_framework and lite_account baked into the image, then
 #              scripts/install_app.sh, into the image's HAF database; then the app once
 #              more: the second run must find the context and skip, not fail
@@ -88,7 +90,7 @@ db_steps() {
 db=()
 for s in "$@"; do
     case "$s" in
-        static) step shellcheck static_shellcheck; static_sqlfluff ;;
+        static) step shellcheck static_shellcheck; step openapi python3 scripts/check_openapi.py; static_sqlfluff ;;
         install|e2e) db+=("$s") ;;
         *) echo "unknown step: $s" >&2; exit 2 ;;
     esac

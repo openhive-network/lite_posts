@@ -322,6 +322,27 @@ Design: `docs/investigations/2026-06-25-lite-accounts-hivemind-integration.md`,
 `2026-06-29-lite-account-posts-app-m2-spec.md` and
 `2026-10-15-lite-accounts-implementation-plan.md` §2 (haf repo).
 
+### OpenAPI spec
+
+`openapi/lite-api.json` is the OpenAPI 3.1 document of the whole `lite.*` family — lite_posts'
+methods (tag `lite_posts`) and lite_social's (tag `lite_social`) — written the way
+haf_api_node's JSON-RPC specs are: `servers: [{url: "/"}]`, one path `/lite/<method>` per
+method, the request body the call's `params`, the response its `result`. Compat-mode
+`bridge.*` / `condenser_api.*` belong to hivemind's spec and are not in it.
+
+`scripts/build_images.sh` builds it, next to the app image, into
+`<registry>/lite_posts/openapi-spec:<short sha>` (plus `:latest` and the tag, as the app image):
+nginx serving the file at `/openapi.json` (and `/`) on port 80, healthchecked with
+`wget --spider 127.0.0.1:80/openapi.json`. haf_api_node lists it in its Swagger UI through the
+service's `io.hive.swagger.url` label.
+
+`scripts/check_openapi.py` (CI's `check_openapi_spec`, AIDEV's static step) fails when the
+document is not valid OpenAPI, or when its methods and those served diverge: lite_posts'
+from the `WHEN 'lite'` branch of `lite_posts.intercept` and `lite.get_info`'s list in
+`db/hivemind_wrapper.sql`, lite_social's from `openapi/lite_social_methods.txt` (lite_social's
+README method table; lite_social is not installed here). Adding or removing a `lite.*`
+method means updating the spec (and, for lite_social's, that list) in the same change.
+
 ## Testing
 
 `tests/integration/test_lite_posts.py` is a testnet integration test run under the HAF
