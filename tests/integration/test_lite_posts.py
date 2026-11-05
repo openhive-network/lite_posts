@@ -1280,7 +1280,7 @@ def test_lite_posts_attestation(haf_node, record_property):
     _run_loop(haf_node.database_url, LA_SCHEMA, h6)
     assert session.execute(text("SELECT hive.app_get_current_block_num(:c)"), {"c": LP_SCHEMA}).scalar() == h5
     # give lite_posts a batching stage that kicks in 2+ blocks behind: [h5+1 .. h6] becomes
-    # one range (the app ships without stages today, i.e. one block per range)
+    # one range (the shipped stage batches only 101+ blocks behind, more than this phase has)
     session.execute(text("""
         UPDATE hafd.contexts
         SET stages = ARRAY[hive.stage('MASSIVE_PROCESSING', 2, 10000, '10 seconds'),
