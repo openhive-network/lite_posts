@@ -109,6 +109,15 @@ Then run the loop (the usual HAF app pattern):
 CALL lite_posts.main('lite_posts');
 ```
 
+The context syncs in stages, as `l2` does: 10k-block ranges (`MASSIVE_PROCESSING`) while 101+
+blocks behind head, then block by block (`live`). It also opts into HAF early block
+processing (when the HAF has `hive.app_context_set_early_block_processing`), so it can
+process blocks while hived still replays. It still never runs ahead of `l2` and `lite_account`.
+HAF has no API to change a context's stages. A context created before the app declared them
+(`hafd.contexts.stages` NULL, so HAF delivered one block per iteration) gets them from the
+next `install_app.sh` run. That run sets them directly in `hafd.contexts`, and the loop
+switches stage on its next iteration. No reinstall or resync is needed.
+
 ## Hivemind serving seam
 
 `db/hivemind_wrapper.sql` (installed by `install_app.sh`) renders bridged lite posts through

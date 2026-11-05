@@ -34,6 +34,16 @@ run() {  # name command...
     fi
 }
 
+check_stages() {  # what
+    local stages
+    stages=$(psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT array_agg(s.name::text ORDER BY s.ord) FROM hafd.contexts c,
+                unnest(c.stages) WITH ORDINALITY AS s(name, distance, blocks_limit, alarm, ord)
+         WHERE c.name = 'lite_posts'") || return 1
+    [ "$stages" = "{MASSIVE_PROCESSING,live}" ] || {
+        echo "$1: lite_posts stages are '$stages', expected MASSIVE_PROCESSING then live"; return 1; }
+}
+
 step_install() {
     # The framework, then lite_account (the app's install needs schemas l2 and
     # lite_account), as the e2e does. The app install includes the hivemind serving seam
@@ -41,12 +51,18 @@ step_install() {
     /l2_framework/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     /lite_account/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     scripts/install_app.sh "--postgres-url=$db_url" || return 1
+    check_stages "fresh install" || return 1
     # Reinstall over installed dependencies (what a haf_api_node `up` does): it must
     # notice the context and skip, not fail.
     scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-again.log" 2>&1 || {
         cat "$out/install-again.log"; echo "second install failed"; return 1; }
     grep -q 'already exists' "$out/install-again.log" || {
         cat "$out/install-again.log"; echo "second install did not report the existing context"; return 1; }
+    # A context created before the app declared stages: the reinstall gives it them.
+    psql "$db_url" -v ON_ERROR_STOP=on -qc "UPDATE hafd.contexts SET stages = NULL WHERE name = 'lite_posts'" || return 1
+    scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-stages.log" 2>&1 || {
+        cat "$out/install-stages.log"; echo "install over a context without stages failed"; return 1; }
+    check_stages "reinstall over a context without stages" || return 1
     # --hivemind-role naming a role this HAF does not have: a warning, not a failure.
     scripts/install_app.sh "--postgres-url=$db_url" --hivemind-role=lite_posts_no_such_role \
         > "$out/install-no-role.log" 2>&1 || {

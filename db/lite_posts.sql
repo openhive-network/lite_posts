@@ -62,6 +62,22 @@
 -- ---------------------------------------------------------------------------
 -- Context + tables
 -- ---------------------------------------------------------------------------
+
+-- Synchronization stages of the context, as l2's: 10k-block ranges while 101+ blocks behind,
+-- block by block near head. Without stages HAF hands the context one block per iteration,
+-- attaching and detaching it around each one. process_blocks gives the same result for any
+-- range size (see index_bridge_comments).
+CREATE OR REPLACE FUNCTION sync_stages()
+RETURNS hive.application_stages
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT ARRAY[
+    hive.stage('MASSIVE_PROCESSING', 101, 10000, '10 seconds'),
+    hive.live_stage()
+  ]::hive.application_stages
+$$;
+
 DO $$
 DECLARE
   __schema VARCHAR;
@@ -81,8 +97,8 @@ BEGIN
   -- irreversible block): blocks before it are never scanned. Only sound when no op of this
   -- app can precede it (a fresh deployment, or a new custom_json namespace); L1 history the
   -- app relies on (authorities, accounts) comes from the framework, which always syncs from
-  -- genesis. HAF lets the block be set only while the context is detached; the first
-  -- app_next_iteration attaches it.
+  -- genesis. HAF lets the block be set only while the context is detached (a context created
+  -- with stages always is); the first app_next_iteration attaches it.
   __start_block := NULLIF(current_setting('custom.start_block', true), '');
   IF __start_block IS NOT NULL THEN
     IF __start_block = 'head' THEN
@@ -94,7 +110,7 @@ BEGIN
 
   PERFORM hive.app_create_context(
     _name => __schema, _schema => __schema, _is_forking => __is_forking,
-    _is_attached => (__first_block IS NULL OR __first_block <= 1)
+    _stages => sync_stages()
   );
   IF __first_block IS NOT NULL AND __first_block > 1 THEN
     PERFORM hive.app_set_current_block_num(__schema, __first_block - 1);
@@ -170,6 +186,44 @@ BEGIN
   PERFORM hive.register_custom_json_type_index(
     __schema, ARRAY[(SELECT value FROM app_config WHERE key = 'custom_json_id')]
   );
+END
+$$;
+
+-- Upgrade path for a context created before it had stages (a no-op on a fresh install):
+-- HAF has no API to change a context's stages, so they are set directly; the context's next
+-- iteration picks the stage for its distance from head. Stages set otherwise are kept.
+DO $$
+DECLARE
+  __schema VARCHAR;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  UPDATE hafd.contexts SET stages = sync_stages()
+  WHERE name = __schema AND stages IS NULL;
+  IF FOUND THEN
+    RAISE NOTICE 'Context % had no synchronization stages; set to %.', __schema, sync_stages();
+  END IF;
+END
+$$;
+
+-- Block processing reads hafd.operations by block range (index_bridge_comments, index_rewards
+-- and l2.process_block_range bound every scan by block number) and hafd.blocks by number, all
+-- indexes HAF keeps through a keep-monotonic massive sync, so the context can process blocks
+-- while hived still replays. It still never runs ahead of l2 and lite_account. Outside the
+-- creation block so a reinstall opts in as well.
+DO $$
+DECLARE
+  __schema VARCHAR;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  IF EXISTS (
+    SELECT 1 FROM pg_proc p
+    JOIN pg_namespace n ON p.pronamespace = n.oid
+    WHERE n.nspname = 'hive' AND p.proname = 'app_context_set_early_block_processing'
+  ) THEN
+    PERFORM hive.app_context_set_early_block_processing(ARRAY[__schema]::hive.contexts_group);
+  ELSE
+    RAISE NOTICE 'HAF has no hive.app_context_set_early_block_processing(); % processes blocks once HAF is ready', __schema;
+  END IF;
 END
 $$;
 
