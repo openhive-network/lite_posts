@@ -18,6 +18,11 @@
 --     stats.muted_reasons (the key goes when nothing else is left), 'reputation-0' /
 --     'reputation-1' leave blacklists, and stats.gray is true only while another mute
 --     reason remains (community moderation / type / parent, community role mute).
+-- Votes: each of the four post calls also has a vote-free `_v2` form (`lite.*` and `bridge.*`,
+-- the counterpart's parameters plus `top_votes`), served by calling hivemind's endpoint with
+-- the votes mode its own `bridge.*_v2` methods use (1); every hivemind post object a wrapper
+-- adds (the created put-back, a lite author's listing) is fetched in the same mode. The
+-- rendering never touches the vote keys, so a lite post keeps the shape the mode gave it.
 -- Both modes: bridge.get_ranked_posts sort=created puts back the current attested posts of
 -- GRAYED gates, which hivemind's created selection drops by author reputation (global and
 -- tag scope; see ranked_posts).
@@ -32,6 +37,9 @@
 -- overridable per node with the `lite_posts.render_base` GUC.
 
 DROP FUNCTION IF EXISTS lite_posts.bridge_get_discussion(JSONB, BOOLEAN);
+DROP FUNCTION IF EXISTS lite_posts.serve_bridge(TEXT, JSONB, BOOLEAN);
+DROP FUNCTION IF EXISTS lite_posts.ranked_posts(JSONB);
+DROP FUNCTION IF EXISTS lite_posts.lite_account_posts(JSONB);
 
 CREATE OR REPLACE FUNCTION lite_posts.render_base()
 RETURNS TEXT
@@ -255,15 +263,17 @@ $$;
 -- (pinned first, then post id descending) and the whole trimmed to `limit`.
 -- Without a grayed gate this is one bridge_gates x hive_accounts_view lookup on top of
 -- hivemind's call, and the result is hivemind's JSONB, unchanged. tag=my (the observer's
--- communities) is not covered.
-CREATE OR REPLACE FUNCTION lite_posts.ranked_posts(_params JSONB)
+-- communities) is not covered. _votes_mode is hivemind's (0: active_votes, 1: vote-free with
+-- top_votes), used for hivemind's call and every put-back post alike.
+CREATE OR REPLACE FUNCTION lite_posts.ranked_posts(_params JSONB, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
-  __posts        JSONB := hivemind_endpoints.bridge_api_get_ranked_posts(_params);
+  __posts        JSONB := hivemind_endpoints.bridge_api_get_ranked_posts(_params, _votes_mode);
   __p            JSONB;
+  __votes        JSONB;
   __tag          TEXT;
   __observer     TEXT;
   __limit        INT;
@@ -275,9 +285,12 @@ DECLARE
   __tag_id       INT;
   __extra        JSONB;
 BEGIN
-  -- hivemind accepted _params, so this normalization (positional / call forms to named) cannot raise
-  __p := hivemind_postgrest_utilities.validate_json_arguments(_params,
-    '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "truncate_body": "number"}'::JSON,
+  -- hivemind accepted _params, so this normalization (positional / call forms to named, in
+  -- hivemind's argument order for the mode) cannot raise
+  __p := hivemind_postgrest_utilities.validate_json_arguments(_params, (CASE WHEN _votes_mode = 0
+    THEN '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "truncate_body": "number"}'
+    ELSE '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "top_votes": "number", "truncate_body": "number"}'
+    END)::JSON,
     1, '{"start_permlink": "permlink must be string"}'::JSONB);
   IF __p->>'sort' IS DISTINCT FROM 'created' OR NOT EXISTS (
        SELECT 1
@@ -298,6 +311,8 @@ BEGIN
     __mask := (SELECT bit_or(1 << r::INT) FROM jsonb_array_elements_text(__p->'muted_reasons_filter') AS r);
   END IF;
   __mask := COALESCE(__mask, 0);
+  __votes := CASE WHEN _votes_mode = 0 THEN '{}'::JSONB
+                  ELSE jsonb_build_object('top_votes', COALESCE((__p->>'top_votes')::NUMERIC::INT, 0)) END;
   __post_id := hivemind_postgrest_utilities.find_comment_id(
     COALESCE(__p->>'start_author', ''), COALESCE(__p->>'start_permlink', ''), True);
   __observer_id := hivemind_postgrest_utilities.find_account_id(__observer, True);
@@ -318,7 +333,8 @@ BEGIN
   FROM (
     SELECT e.id,
            hivemind_endpoints.bridge_api_get_post(jsonb_build_object('author', e.l1_author, 'permlink', e.permlink)
-             || CASE WHEN __observer = '' THEN '{}'::JSONB ELSE jsonb_build_object('observer', __observer) END) AS post
+             || CASE WHEN __observer = '' THEN '{}'::JSONB ELSE jsonb_build_object('observer', __observer) END
+             || __votes, _votes_mode) AS post
     FROM (
       SELECT hp.id, ap.l1_author, ap.permlink
       FROM lite_posts.attested_posts ap
@@ -428,8 +444,10 @@ $$;
 -- its id; limit and truncate_body are validated as hivemind does. Each row is hivemind's
 -- bridge_api_get_post object, rendered native with every lite parent named by its DID.
 -- blog / feed need lite social and are refused, as are include_own and community. An
--- unregistered lite name gets hivemind's unknown-account error.
-CREATE OR REPLACE FUNCTION lite_posts.lite_account_posts(_params JSONB)
+-- unregistered lite name gets hivemind's unknown-account error. _votes_mode is hivemind's: with
+-- 1, top_votes (0..10) is taken and validated as hivemind does, and each row is fetched
+-- vote-free.
+CREATE OR REPLACE FUNCTION lite_posts.lite_account_posts(_params JSONB, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -445,11 +463,14 @@ DECLARE
   __observer    TEXT;
   __observer_id INT;
   __post_id     INT;
+  __votes       JSONB := '{}'::JSONB;
   __posts       JSONB;
 BEGIN
   -- the DID account stays out of hivemind's validation, which takes no DID for an account
-  __p := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params - 'account'),
-    '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "truncate_body": "number", "include_own": "boolean", "community": "string"}'::JSON,
+  __p := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params - 'account'), (CASE WHEN _votes_mode = 0
+    THEN '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "truncate_body": "number", "include_own": "boolean", "community": "string"}'
+    ELSE '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "top_votes": "number", "truncate_body": "number", "include_own": "boolean", "community": "string"}'
+    END)::JSON,
     1, '{"start_permlink": "permlink must be string"}'::JSONB);
   __sort := __p->>'sort';
   IF __sort IN ('blog', 'feed') THEN
@@ -472,6 +493,10 @@ BEGIN
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), least(20, __max), 1, __max, 'limit');
   __truncate := hivemind_postgrest_utilities.valid_number(
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'truncate_body', False), 0, 0, NULL, 'truncate_body');
+  IF _votes_mode <> 0 THEN
+    __votes := jsonb_build_object('top_votes', hivemind_postgrest_utilities.valid_number(
+      hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'top_votes', False), 0, 0, 10, 'top_votes'));
+  END IF;
   __post_id := hivemind_postgrest_utilities.find_comment_id(
     COALESCE(__p->>'start_author', ''), COALESCE(__p->>'start_permlink', ''), True);
   __observer := COALESCE(__p->>'observer', '');
@@ -507,7 +532,8 @@ BEGIN
   FROM (
     SELECT pg.id,
            hivemind_endpoints.bridge_api_get_post(jsonb_build_object('author', ha.name, 'permlink', hpd.permlink)
-             || CASE WHEN __observer = '' THEN '{}'::JSONB ELSE jsonb_build_object('observer', __observer) END) AS post
+             || CASE WHEN __observer = '' THEN '{}'::JSONB ELSE jsonb_build_object('observer', __observer) END
+             || __votes, _votes_mode) AS post
     FROM page pg
     JOIN hivemind_app.live_posts_comments_view hp ON hp.id = pg.id
     JOIN hivemind_app.hive_accounts_view ha ON ha.id = hp.author_id
@@ -569,7 +595,9 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION lite_posts.serve_bridge(_method TEXT, _params JSONB, _native BOOLEAN)
+-- _method is the non-_v2 name; _votes_mode is hivemind's: 0 for it, 1 for its _v2 form. The
+-- default keeps extensions' three-argument calls (lite_social) serving the full form.
+CREATE OR REPLACE FUNCTION lite_posts.serve_bridge(_method TEXT, _params JSONB, _native BOOLEAN, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -577,18 +605,18 @@ AS $$
 BEGIN
   IF _native AND _method = 'get_account_posts' AND jsonb_typeof(_params) = 'object'
      AND NOT _params ? 'used_call_keyword' AND _params->>'account' LIKE 'did:lite:%' THEN
-    RETURN lite_posts.lite_account_posts(_params);
+    RETURN lite_posts.lite_account_posts(_params, _votes_mode);
   END IF;
   _params := lite_posts.translate_params(_params);
   CASE _method
     WHEN 'get_discussion' THEN
-      RETURN lite_posts.render_discussion(hivemind_endpoints.bridge_api_get_discussion(_params), _native);
+      RETURN lite_posts.render_discussion(hivemind_endpoints.bridge_api_get_discussion(_params, _votes_mode), _native);
     WHEN 'get_post' THEN
-      RETURN lite_posts.render_one(hivemind_endpoints.bridge_api_get_post(_params), _native);
+      RETURN lite_posts.render_one(hivemind_endpoints.bridge_api_get_post(_params, _votes_mode), _native);
     WHEN 'get_ranked_posts' THEN
-      RETURN lite_posts.render_posts(lite_posts.ranked_posts(_params), _native);
+      RETURN lite_posts.render_posts(lite_posts.ranked_posts(_params, _votes_mode), _native);
     WHEN 'get_account_posts' THEN
-      RETURN lite_posts.render_posts(hivemind_endpoints.bridge_api_get_account_posts(_params), _native);
+      RETURN lite_posts.render_posts(hivemind_endpoints.bridge_api_get_account_posts(_params, _votes_mode), _native);
   END CASE;
 END
 $$;
@@ -622,7 +650,8 @@ SET search_path TO lite_posts, public
 AS $$
 DECLARE
   __extra      TEXT;
-  __methods    JSONB := jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts', 'get_profile');
+  __methods    JSONB := jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts', 'get_profile',
+                                        'get_discussion_v2', 'get_post_v2', 'get_ranked_posts_v2', 'get_account_posts_v2');
   __apps       JSONB := jsonb_build_object('posts', custom_json_id());
   __extensions JSONB := '[]'::JSONB;
   __ext        JSONB;
@@ -709,7 +738,9 @@ BEGIN
 %s  CASE _api
     WHEN 'bridge' THEN
       IF _method IN ('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts') THEN
-        RETURN lite_posts.serve_bridge(_method, _params, False);
+        RETURN lite_posts.serve_bridge(_method, _params, False, 0::SMALLINT);
+      ELSIF _method IN ('get_discussion_v2', 'get_post_v2', 'get_ranked_posts_v2', 'get_account_posts_v2') THEN
+        RETURN lite_posts.serve_bridge(left(_method, -3), _params, False, 1::SMALLINT);
       END IF;
     WHEN 'condenser_api' THEN
       IF _method = 'get_content' THEN
@@ -719,7 +750,9 @@ BEGIN
       END IF;
     WHEN 'lite' THEN
       IF _method IN ('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts') THEN
-        RETURN lite_posts.serve_bridge(_method, _params, True);
+        RETURN lite_posts.serve_bridge(_method, _params, True, 0::SMALLINT);
+      ELSIF _method IN ('get_discussion_v2', 'get_post_v2', 'get_ranked_posts_v2', 'get_account_posts_v2') THEN
+        RETURN lite_posts.serve_bridge(left(_method, -3), _params, True, 1::SMALLINT);
       ELSIF _method = 'get_profile' THEN
         RETURN lite_posts.get_profile(_params);
       ELSIF _method = 'get_info' THEN
@@ -830,9 +863,9 @@ BEGIN
   EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.bridge_gates, lite_posts.app_config, lite_posts.lite_profiles TO %I', __role);
   EXECUTE format('GRANT EXECUTE ON FUNCTION
       lite_posts.intercept(TEXT, TEXT, JSONB),
-      lite_posts.serve_bridge(TEXT, JSONB, BOOLEAN),
-      lite_posts.ranked_posts(JSONB),
-      lite_posts.lite_account_posts(JSONB),
+      lite_posts.serve_bridge(TEXT, JSONB, BOOLEAN, SMALLINT),
+      lite_posts.ranked_posts(JSONB, SMALLINT),
+      lite_posts.lite_account_posts(JSONB, SMALLINT),
       lite_posts.get_profile(JSONB),
       lite_posts.render_lite_parents(JSONB),
       lite_posts.serve_condenser_content(BOOLEAN, JSONB),

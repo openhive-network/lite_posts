@@ -167,6 +167,156 @@
         }
       }
     },
+    "/lite/get_discussion_v2": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "A post and its replies, rendered in native mode, vote-free.",
+        "description": "`lite.get_discussion`'s parameters plus `top_votes`, and its behaviour, with each post in hivemind's vote-free shape (`bridge.get_discussion_v2`, served by hivemind's endpoint in the votes mode its `_v2` methods use): no `active_votes`, `observer_vote`, `top_votes` on request. The same call under `bridge.*` (`bridge.get_discussion_v2`) is the compat form, rendered as `bridge.get_discussion`. A node without it answers hivemind's unknown-method error: fall back to `lite.get_discussion`.",
+        "operationId": "get_discussion_v2",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_discussion_v2_params"
+              },
+              "example": {
+                "author": "did:lite:brave-otter-4823",
+                "permlink": "hello-world",
+                "top_votes": 3
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_discussion_v2`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscussionV2"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_post_v2": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "One post, rendered in native mode, vote-free.",
+        "description": "`lite.get_post`'s parameters plus `top_votes`, and its behaviour, with each post in hivemind's vote-free shape (`bridge.get_post_v2`, served by hivemind's endpoint in the votes mode its `_v2` methods use): no `active_votes`, `observer_vote`, `top_votes` on request. The same call under `bridge.*` (`bridge.get_post_v2`) is the compat form, rendered as `bridge.get_post`. A node without it answers hivemind's unknown-method error: fall back to `lite.get_post`.",
+        "operationId": "get_post_v2",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_post_v2_params"
+              },
+              "example": {
+                "author": "did:lite:brave-otter-4823",
+                "permlink": "hello-world",
+                "top_votes": 3
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_post_v2`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostV2"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_ranked_posts_v2": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "Ranked posts, rendered in native mode, vote-free.",
+        "description": "`lite.get_ranked_posts`'s parameters plus `top_votes`, and its behaviour, with each post in hivemind's vote-free shape (`bridge.get_ranked_posts_v2`, served by hivemind's endpoint in the votes mode its `_v2` methods use): no `active_votes`, `observer_vote`, `top_votes` on request. The same call under `bridge.*` (`bridge.get_ranked_posts_v2`) is the compat form, rendered as `bridge.get_ranked_posts`. A node without it answers hivemind's unknown-method error: fall back to `lite.get_ranked_posts`.",
+        "operationId": "get_ranked_posts_v2",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_ranked_posts_v2_params"
+              },
+              "example": {
+                "sort": "created",
+                "tag": "",
+                "limit": 10,
+                "top_votes": 3
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_ranked_posts_v2`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostsV2"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lite/get_account_posts_v2": {
+      "post": {
+        "tags": [
+          "lite_posts"
+        ],
+        "summary": "An account's posts, rendered in native mode, vote-free.",
+        "description": "`lite.get_account_posts`'s parameters plus `top_votes`, and its behaviour, with each post in hivemind's vote-free shape (`bridge.get_account_posts_v2`, served by hivemind's endpoint in the votes mode its `_v2` methods use): no `active_votes`, `observer_vote`, `top_votes` on request. The same call under `bridge.*` (`bridge.get_account_posts_v2`) is the compat form, rendered as `bridge.get_account_posts`. A node without it answers hivemind's unknown-method error: fall back to `lite.get_account_posts`.",
+        "operationId": "get_account_posts_v2",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/get_account_posts_v2_params"
+              },
+              "example": {
+                "sort": "posts",
+                "account": "did:lite:brave-otter-4823",
+                "limit": 20,
+                "top_votes": 3
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC `result` of `lite.get_account_posts_v2`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostsV2"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/lite/get_profile": {
       "post": {
         "tags": [
@@ -790,10 +940,228 @@
         ],
         "additionalProperties": true
       },
+      "PostV2": {
+        "type": "object",
+        "description": "hivemind's vote-free `bridge` post object (its `bridge.*_v2` shape), rendered in native mode like `Post`: no `active_votes` key, `observer_vote` always present, `top_votes` only when requested, `stats.total_votes` the vote count. Lite posts (attested posts, the `sort=created` put-back, a `did:lite:` account's listing) come out in the same shape.",
+        "properties": {
+          "post_id": {
+            "type": "integer",
+            "description": "hivemind's post id."
+          },
+          "author": {
+            "type": "string",
+            "description": "The post's author: `did:lite:<name>` for a current attested post, else the L1 account.",
+            "examples": [
+              "did:lite:brave-otter-4823"
+            ]
+          },
+          "permlink": {
+            "type": "string",
+            "description": "The permlink (the gate's permlink for an attested post)."
+          },
+          "category": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "json_metadata": {
+            "type": "object"
+          },
+          "created": {
+            "type": "string",
+            "description": "Block time, `YYYY-MM-DDTHH:MM:SS`."
+          },
+          "updated": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "children": {
+            "type": "integer"
+          },
+          "net_rshares": {
+            "type": "integer"
+          },
+          "is_paidout": {
+            "type": "boolean"
+          },
+          "payout_at": {
+            "type": "string"
+          },
+          "payout": {
+            "type": "number"
+          },
+          "pending_payout_value": {
+            "type": "string"
+          },
+          "author_payout_value": {
+            "type": "string"
+          },
+          "curator_payout_value": {
+            "type": "string"
+          },
+          "promoted": {
+            "type": "string"
+          },
+          "replies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "In a `get_discussion` result: the keys of the replies, `did:lite:<name>/<permlink>` for attested ones."
+          },
+          "observer_vote": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "rshares": {
+                    "type": "integer"
+                  },
+                  "percent": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "rshares",
+                  "percent"
+                ]
+              }
+            ],
+            "description": "The `observer`'s vote on the post, looked up directly (correct on posts with any number of votes); `null` without an observer, when the observer has not voted, or for a DID observer (lite users cannot vote yet). A removed vote reads `{\"rshares\": 0, \"percent\": 0}`."
+          },
+          "top_votes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "voter": {
+                  "type": "string"
+                },
+                "rshares": {
+                  "type": "integer"
+                },
+                "percent": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "voter",
+                "rshares",
+                "percent"
+              ]
+            },
+            "description": "Only with `top_votes` > 0: up to that many votes, largest `|rshares|` first (ties by voter account id), leaving out voters the observer muted."
+          },
+          "author_reputation": {
+            "type": "number",
+            "description": "`25` for a lite author: no L1 reputation backs it."
+          },
+          "stats": {
+            "type": "object",
+            "properties": {
+              "hide": {
+                "type": "boolean"
+              },
+              "gray": {
+                "type": "boolean"
+              },
+              "total_votes": {
+                "type": "integer"
+              },
+              "flag_weight": {
+                "type": "number"
+              },
+              "is_pinned": {
+                "type": "boolean"
+              },
+              "muted_reasons": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "description": "hivemind's codes 0-4; with lite_social installed, `16` (`MUTED_LITE_COMMUNITY`) for a lite author's post muted by the community's mods, or by its lite role."
+              }
+            }
+          },
+          "beneficiaries": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "max_accepted_payout": {
+            "type": "string"
+          },
+          "percent_hbd": {
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          },
+          "blacklists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "community": {
+            "type": "string"
+          },
+          "community_title": {
+            "type": "string"
+          },
+          "author_role": {
+            "type": "string"
+          },
+          "author_title": {
+            "type": "string"
+          },
+          "parent_author": {
+            "type": "string",
+            "description": "`did:lite:<name>` when the parent is itself a current attested post known to the result."
+          },
+          "parent_permlink": {
+            "type": "string"
+          },
+          "reblogged_by": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Identity"
+            },
+            "description": "Blog and feed entries: who put the post there (lite_social)."
+          }
+        },
+        "required": [
+          "author",
+          "permlink",
+          "observer_vote"
+        ],
+        "additionalProperties": true,
+        "not": {
+          "required": [
+            "active_votes"
+          ]
+        }
+      },
       "Posts": {
         "type": "array",
         "items": {
           "$ref": "#/components/schemas/Post"
+        }
+      },
+      "PostsV2": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/PostV2"
         }
       },
       "Discussion": {
@@ -809,6 +1177,27 @@
               "permlink": "hello-world",
               "author_reputation": 25,
               "replies": []
+            }
+          }
+        ]
+      },
+      "DiscussionV2": {
+        "type": "object",
+        "description": "hivemind's discussion map, keyed `<author>/<permlink>`; an attested post's key is `did:lite:<name>/<permlink>`. Each post in the vote-free shape (`PostV2`).",
+        "additionalProperties": {
+          "$ref": "#/components/schemas/PostV2"
+        },
+        "examples": [
+          {
+            "did:lite:brave-otter-4823/hello-world": {
+              "author": "did:lite:brave-otter-4823",
+              "permlink": "hello-world",
+              "author_reputation": 25,
+              "replies": [],
+              "observer_vote": null,
+              "stats": {
+                "total_votes": 0
+              }
             }
           }
         ]
@@ -995,7 +1384,11 @@
               "get_post",
               "get_ranked_posts",
               "get_account_posts",
-              "get_profile"
+              "get_profile",
+              "get_discussion_v2",
+              "get_post_v2",
+              "get_ranked_posts_v2",
+              "get_account_posts_v2"
             ]
           }
         ]
@@ -1197,6 +1590,33 @@
           "permlink"
         ]
       },
+      "get_discussion_v2_params": {
+        "type": "object",
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "permlink": {
+            "type": "string"
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          },
+          "top_votes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "default": 0,
+            "description": "How many of the post's largest votes (by `|rshares|`) to add as `top_votes`; 0 adds no `top_votes` key. Outside 0..10 is hivemind's parameter error."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "author",
+          "permlink"
+        ]
+      },
       "get_post_params": {
         "type": "object",
         "properties": {
@@ -1209,6 +1629,33 @@
           "observer": {
             "type": "string",
             "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "author",
+          "permlink"
+        ]
+      },
+      "get_post_v2_params": {
+        "type": "object",
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "permlink": {
+            "type": "string"
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          },
+          "top_votes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "default": 0,
+            "description": "How many of the post's largest votes (by `|rshares|`) to add as `top_votes`; 0 adds no `top_votes` key. Outside 0..10 is hivemind's parameter error."
           }
         },
         "additionalProperties": false,
@@ -1272,6 +1719,68 @@
           "sort"
         ]
       },
+      "get_ranked_posts_v2_params": {
+        "type": "object",
+        "properties": {
+          "sort": {
+            "type": "string",
+            "enum": [
+              "trending",
+              "hot",
+              "created",
+              "promoted",
+              "payout",
+              "payout_comments",
+              "muted"
+            ]
+          },
+          "start_author": {
+            "type": "string",
+            "description": "Cursor: the author of the last row of the previous page, as rendered (a DID for an attested post)."
+          },
+          "start_permlink": {
+            "type": "string",
+            "description": "Cursor: the permlink of the last row of the previous page."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size, 1..hivemind's maximum.",
+            "default": 20,
+            "minimum": 1
+          },
+          "tag": {
+            "type": "string",
+            "description": "A tag, a community (`hive-NNNN`), `my`, or empty for all."
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          },
+          "muted_reasons_filter": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "top_votes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "default": 0,
+            "description": "How many of the post's largest votes (by `|rshares|`) to add as `top_votes`; 0 adds no `top_votes` key. Outside 0..10 is hivemind's parameter error."
+          },
+          "truncate_body": {
+            "type": "integer",
+            "description": "Truncate `body` to this many characters (0: no truncation).",
+            "default": 0,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sort"
+        ]
+      },
       "get_account_posts_params": {
         "type": "object",
         "properties": {
@@ -1306,6 +1815,67 @@
           "observer": {
             "type": "string",
             "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          },
+          "truncate_body": {
+            "type": "integer",
+            "description": "Truncate `body` to this many characters (0: no truncation).",
+            "default": 0,
+            "minimum": 0
+          },
+          "include_own": {
+            "type": "boolean"
+          },
+          "community": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sort",
+          "account"
+        ]
+      },
+      "get_account_posts_v2_params": {
+        "type": "object",
+        "properties": {
+          "sort": {
+            "type": "string",
+            "enum": [
+              "blog",
+              "feed",
+              "posts",
+              "comments",
+              "replies",
+              "payout"
+            ]
+          },
+          "account": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "start_author": {
+            "type": "string",
+            "description": "Cursor: the author of the last row of the previous page, as rendered (a DID for an attested post)."
+          },
+          "start_permlink": {
+            "type": "string",
+            "description": "Cursor: the permlink of the last row of the previous page."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size, 1..hivemind's maximum.",
+            "default": 20,
+            "minimum": 1
+          },
+          "observer": {
+            "type": "string",
+            "description": "Who is looking (mutes, roles). A DID observer is no observer to hivemind; with lite_social installed, a `did:lite:` observer's own mutes apply."
+          },
+          "top_votes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "default": 0,
+            "description": "How many of the post's largest votes (by `|rshares|`) to add as `top_votes`; 0 adds no `top_votes` key. Outside 0..10 is hivemind's parameter error."
           },
           "truncate_body": {
             "type": "integer",
