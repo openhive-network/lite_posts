@@ -138,8 +138,10 @@ raised through hivemind's own `hivemind_postgrest_utilities.raise_*` helpers, so
 | api | methods | mode |
 |---|---|---|
 | `bridge` | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` | compat |
+| `bridge` | `get_discussion_v2`, `get_post_v2`, `get_ranked_posts_v2`, `get_account_posts_v2` — vote-free (see [Vote-free post calls](#vote-free-post-calls-_v2)) | compat |
 | `condenser_api` | `get_content`, `get_content_replies` | compat |
 | `lite` | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` — the parameters and response shape of the `bridge` method of the same name | native |
+| `lite` | `get_discussion_v2`, `get_post_v2`, `get_ranked_posts_v2`, `get_account_posts_v2` — the `lite` method's parameters plus `top_votes`, vote-free | native |
 | `lite` | `get_profile` — `bridge.get_profile`'s parameters (see [Lite account reads](#lite-account-reads)) | native |
 | `lite` | `get_info` (params `{}`) | capability probe |
 | `lite` | anything else | hivemind's unknown-method error |
@@ -180,6 +182,32 @@ Only a **current** attestation counts: a post the gate edited after the lite acc
 attested is rendered as stock hivemind output in both modes. Each response costs one
 `attested_posts` join over the posts it contains; a response with no attested post is
 returned unchanged (the same JSONB value).
+
+### Vote-free post calls (`_v2`)
+
+Each of the four post calls has a `_v2` form under both `lite.*` (native) and `bridge.*`
+(compat), mirroring hivemind's `bridge.*_v2` (hivemind `docs/bridge-votes.md`). It takes the
+counterpart's parameters plus `top_votes` (integer 0–10, default 0), and is served exactly
+like the counterpart, except that every hivemind endpoint call — hivemind's own listing, each
+`created` put-back post, each row of a lite author's listing — passes `_votes_mode = 1`, the
+mode hivemind's `_v2` methods use. So votes are never aggregated, and each post object has:
+
+- no `active_votes` key;
+- `observer_vote`: `{"rshares", "percent"}` when `observer` voted on the (L1) post, else
+  `null` — always `null` for a DID observer, which is no observer;
+- `top_votes` only when `top_votes` > 0: up to that many `{voter, rshares, percent}`, largest
+  `|rshares|` first;
+- `stats.total_votes`, the vote count.
+
+The rendering (compat header, native DIDs and reputation) never touches these keys, so an
+attested post, the put-back and `lite.get_account_posts_v2` with `account = did:lite:<name>`
+come out in that same shape. `top_votes` is validated by hivemind (the lite account listing
+validates it the same way itself); outside 0–10 is hivemind's parameter error, and on the
+full forms it is an unexpected keyword, as in hivemind. The full forms' responses are
+unchanged. A node without the `_v2` forms answers `unknown method` (`lite.*`), so a client
+falls back to the full form; `lite.get_info`'s `methods` lists them. hivemind's dispatcher
+hands every method name to the intercept before its own routing, so `bridge.*_v2` needs
+nothing on the hivemind side.
 
 ### DIDs on the way in
 
@@ -247,7 +275,8 @@ registered gate (`bridge_gates`); `pools` stays empty, as lite_posts keeps no po
 ```json
 {"version": "<lite_posts commit>", "modes": ["compat", "native"], "render_base": "https://hive.blog",
  "apps": {"posts": "<custom_json id>"},
- "methods": ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile"]}
+ "methods": ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile",
+             "get_discussion_v2", "get_post_v2", "get_ranked_posts_v2", "get_account_posts_v2"]}
 ```
 
 `version` is the image's commit, i.e. its tag: the 8-char short sha `install_app.sh` recorded
@@ -314,6 +343,7 @@ optional lite_posts serving intercept"), it is reachable only by a direct SQL ca
 
 **Hivemind version.** The `hivemind_endpoints.*` signatures the wrappers call
 (`bridge_api_get_discussion|get_post|get_ranked_posts|get_account_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)`,
+called with an explicit `_votes_mode`: `0` for the full forms, `1` — hivemind's vote-free mode, taking `top_votes` — for the `_v2` forms;
 `condenser_api_get_content(_params JSONB, _get_replies BOOLEAN, _content_additions BOOLEAN)`,
 `bridge_api_get_profile(_params JSONB)`)
 and the `raise_*` helpers (with `invalid_account_exception`) are hivemind internals, not a
@@ -324,8 +354,10 @@ stable contract; so are what the `created` put-back and the lite account reads u
 / `live_posts_comments_view` (`id`, `author_id`, `permlink_id`, `parent_id`, `depth`) /
 `hive_permlink_data` / `hive_post_tags` / `hive_communities` / `muted_accounts_by_id_view` /
 `hive_roles`. They were checked
-against hivemind `7e9a4bb72d4d8da1018125e60411887c69a3764f` (develop, 2026-10-18), by reading
-the source; the CI test runs against a stub of them. Re-check them on every hivemind bump.
+against hivemind `7e9a4bb72d4d8da1018125e60411887c69a3764f` (develop, 2026-10-18), and the
+`_votes_mode` / `top_votes` contract against `7061b7db1e294d1f74c45b7ae10a65cc9ca7eacb`
+(develop, 2026-11-06; the `_v2` forms need a hivemind that has its own `bridge.*_v2`
+methods, on an older one they fail with its unexpected-keyword or argument error), by reading the source; the CI test runs against a stub of them. Re-check them on every hivemind bump.
 
 Design: `docs/investigations/2026-06-25-lite-accounts-hivemind-integration.md`,
 `2026-06-29-lite-account-posts-app-m2-spec.md` and

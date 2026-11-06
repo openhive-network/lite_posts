@@ -55,8 +55,9 @@ Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemin
   lite_posts.intercept returns NULL for what it does not serve, renders bridge.* /
   condenser_api.* in compat mode (attribution header) and lite.* in native mode (DIDs, no
   reputation mute), translates DID inputs, keeps a grayed gate's attested posts in
-  get_ranked_posts sort=created (global, tag, community; limit and cursor), answers
-  lite.get_info; serves a lite account's posts / comments / replies (lite.get_account_posts)
+  get_ranked_posts sort=created (global, tag, community; limit and cursor), serves the
+  vote-free _v2 form of each post call (lite.* and bridge.*; the put-back and lite rendering
+  in that shape, top_votes validated), answers lite.get_info; serves a lite account's posts / comments / replies (lite.get_account_posts)
   and profile (lite.get_profile, a gate's flagged as a gateway) without a plan that walks
   hafd.blocks (EXPLAIN: every block-table scan carries an equality on num); install_app.sh
   --hivemind-role grants it and turns hivemind.lite_intercept on. An extension registered with
@@ -78,6 +79,7 @@ import tempfile
 import time
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 import test_tools as tt
@@ -455,34 +457,77 @@ BEGIN
   RETURN __post;
 END $f$;
 
+-- hivemind's argument list for a votes mode: _votes_mode 1 (the *_v2 methods) takes
+-- top_votes, at hivemind's position (before the args in _after)
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_args(_args TEXT[], _votes_mode SMALLINT, _after TEXT[])
+RETURNS TEXT[] LANGUAGE sql IMMUTABLE AS $f$
+  SELECT CASE WHEN _votes_mode = 0 THEN _args
+              ELSE ARRAY(SELECT a FROM unnest(_args) a WHERE NOT a = ANY(_after)) || 'top_votes'::TEXT
+                   || ARRAY(SELECT a FROM unnest(_args) WITH ORDINALITY u(a, o) WHERE a = ANY(_after) ORDER BY o) END $f$;
+
+-- hivemind's vote-free post shape for _votes_mode 1, from the canned active_votes
+-- ({voter, rshares, percent}): active_votes goes, observer_vote is the observer's vote (null
+-- when none), top_votes (0..10, validated as hivemind does) the largest |rshares| first
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_votes(_post JSONB, _params JSONB, _votes_mode SMALLINT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
+DECLARE
+  __top INT;
+  __votes JSONB := COALESCE(_post->'active_votes', '[]');
+BEGIN
+  IF _votes_mode = 0 OR _post IS NULL THEN
+    RETURN _post;
+  END IF;
+  __top := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(_params, 'top_votes', False), 0, 0, 10, 'top_votes');
+  _post := (_post - 'active_votes') || jsonb_build_object('observer_vote',
+    (SELECT jsonb_build_object('rshares', v->'rshares', 'percent', v->'percent')
+     FROM jsonb_array_elements(__votes) v WHERE v->>'voter' = _params->>'observer' LIMIT 1));
+  IF __top > 0 THEN
+    _post := _post || jsonb_build_object('top_votes', COALESCE((
+      SELECT jsonb_agg(t.v ORDER BY t.o) FROM (
+        SELECT jsonb_build_object('voter', v->'voter', 'rshares', v->'rshares', 'percent', v->'percent') AS v,
+               row_number() OVER (ORDER BY abs((v->>'rshares')::BIGINT) DESC, v->>'voter') AS o
+        FROM jsonb_array_elements(__votes) v) t
+      WHERE t.o <= __top), '[]'));
+  END IF;
+  RETURN _post;
+END $f$;
+
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_post(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
+  hivemind_endpoints.stub_args(ARRAY['author', 'permlink', 'observer'], _votes_mode, '{}'));
 BEGIN
-  RETURN hivemind_endpoints.stub_post(hivemind_endpoints.stub_validate(_params, ARRAY['author', 'permlink', 'observer']));
+  RETURN hivemind_endpoints.stub_votes(hivemind_endpoints.stub_post(__p), __p, _votes_mode);
 END $f$;
 
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_discussion(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
-DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, ARRAY['author', 'permlink', 'observer', 'muted_reasons_filter']);
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
+  hivemind_endpoints.stub_args(ARRAY['author', 'permlink', 'observer', 'muted_reasons_filter'], _votes_mode, '{}'));
 BEGIN
   PERFORM hivemind_endpoints.stub_post(__p);
-  RETURN (SELECT jsonb_object_agg((post->>'author') || '/' || (post->>'permlink'), post)
+  RETURN (SELECT jsonb_object_agg((post->>'author') || '/' || (post->>'permlink'), hivemind_endpoints.stub_votes(post, __p, _votes_mode))
           FROM hivemind_endpoints.stub_posts WHERE root = (__p->>'author') || '/' || (__p->>'permlink'));
 END $f$;
 
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_ranked_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, hivemind_endpoints.stub_args(
+  ARRAY['sort', 'start_author', 'start_permlink', 'limit', 'tag', 'observer', 'muted_reasons_filter', 'truncate_body'], _votes_mode, '{truncate_body}'));
 BEGIN
-  RETURN hivemind_endpoints.stub_ranked(hivemind_endpoints.stub_validate(_params,
-    ARRAY['sort', 'start_author', 'start_permlink', 'limit', 'tag', 'observer', 'muted_reasons_filter', 'truncate_body']), NULL);
+  RETURN (SELECT COALESCE(jsonb_agg(hivemind_endpoints.stub_votes(p.post, __p, _votes_mode) ORDER BY p.ord), '[]')
+          FROM jsonb_array_elements(hivemind_endpoints.stub_ranked(__p, NULL)) WITH ORDINALITY AS p(post, ord));
 END $f$;
 
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_account_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
-DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
-  ARRAY['sort', 'account', 'start_author', 'start_permlink', 'limit', 'observer', 'truncate_body', 'include_own', 'community']);
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, hivemind_endpoints.stub_args(
+  ARRAY['sort', 'account', 'start_author', 'start_permlink', 'limit', 'observer', 'truncate_body', 'include_own', 'community'],
+  _votes_mode, '{truncate_body, include_own, community}'));
 BEGIN
-  RETURN hivemind_endpoints.stub_ranked(__p, __p->>'account');
+  RETURN (SELECT COALESCE(jsonb_agg(hivemind_endpoints.stub_votes(p.post, __p, _votes_mode) ORDER BY p.ord), '[]')
+          FROM jsonb_array_elements(hivemind_endpoints.stub_ranked(__p, __p->>'account')) WITH ORDINALITY AS p(post, ord));
 END $f$;
 
 -- a profile for any author of the canned posts; hivemind's error for anyone else
@@ -960,16 +1005,74 @@ def test_lite_posts_attestation(haf_node, record_property):
     set_stub_posts(session, [("gate1/p-double", True, muted)])
     assert intercept(session, "lite", "get_post", {"author": "gate1", "permlink": "p-double"})["stats"] == \
         {"gray": True, "hide": False, "muted_reasons": [0]}
+
+    # The vote-free _v2 forms (lite.* and bridge.*): hivemind's endpoint in votes mode 1, so
+    # no active_votes, the observer's vote and, on request, the top votes; the put-back and
+    # the rendering come out in the same shape, while the full forms keep active_votes.
+    votes = [{"voter": "realuser", "rshares": 500, "percent": 5000},
+             {"voter": "v-small", "rshares": 10, "percent": 100},
+             {"voter": "v-down", "rshares": -900, "percent": -10000},
+             {"voter": "initminer", "rshares": 300, "percent": 3000}]
+
+    def with_votes(post: dict[str, Any]) -> dict[str, Any]:
+        return {**post, "active_votes": votes, "stats": {**post["stats"], "total_votes": len(votes)}}
+
+    def vote_free(post: dict[str, Any], observer_vote: dict[str, int] | None = None,
+                  top: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        out = {**{k: v for k, v in post.items() if k != "active_votes"}, "observer_vote": observer_vote}
+        return out if top is None else {**out, "top_votes": top}
+
+    set_stub_posts(session, [(f"{p['author']}/{p['permlink']}", True, with_votes(p))
+                             for p in (r_new, g_double, g_jump, r_mid, g_happy, r_old)])
+    mine = {"rshares": 500, "percent": 5000}
+    top3 = [{"voter": "v-down", "rshares": -900, "percent": -10000}, {"voter": "realuser", "rshares": 500, "percent": 5000},
+            {"voter": "initminer", "rshares": 300, "percent": 3000}]
+    watched = {**created, "observer": "realuser"}
+    full = intercept(session, "lite", "get_ranked_posts", watched)
+    assert full == [with_votes(p) for p in (r_new, as_native(g_double), r_mid, as_native(g_happy), r_old)], full
+    lite_v2 = intercept(session, "lite", "get_ranked_posts_v2", watched)
+    assert lite_v2 == [vote_free(p, mine) for p in full], lite_v2   # the put-back lite posts included
+    assert all("active_votes" not in p and p["stats"]["total_votes"] == len(votes) for p in lite_v2), lite_v2
+    assert intercept(session, "lite", "get_ranked_posts_v2", {**created, "observer": "gate1", "top_votes": 3}) == \
+        [vote_free(p, None, top3) for p in full]
+    # positional: top_votes sits before truncate_body, as in hivemind's _v2 argument list
+    assert intercept(session, "lite", "get_ranked_posts_v2", ["created", "", "", 2, "", "realuser", [], 3]) == \
+        [vote_free(p, mine, top3) for p in full[:2]]
+    compat_full = intercept(session, "bridge", "get_ranked_posts", watched)
+    assert compat_full == [with_votes(p) for p in (r_new, as_compat(g_double), r_mid, as_compat(g_happy), r_old)]
+    assert intercept(session, "bridge", "get_ranked_posts_v2", watched) == [vote_free(p, mine) for p in compat_full]
+    double = {"author": "gate1", "permlink": "p-double", "observer": "realuser"}
+    assert intercept(session, "lite", "get_post_v2", {**double, "author": "did:lite:alice", "top_votes": 1}) == \
+        vote_free(with_votes(as_native(g_double)), mine, top3[:1])
+    assert intercept(session, "bridge", "get_post_v2", double) == vote_free(with_votes(as_compat(g_double)), mine)
+    assert intercept(session, "lite", "get_discussion_v2", double) == \
+        {"did:lite:alice/p-double": vote_free(with_votes(as_native(g_double)), mine)}
+    assert intercept(session, "lite", "get_account_posts_v2", {"sort": "posts", "account": "gate1"}) == \
+        [vote_free(with_votes(as_native(g_double))), vote_free(with_votes(g_jump)), vote_free(with_votes(as_native(g_happy)))]
+    # top_votes: 0..10 on the _v2 forms only
+    for bad in (11, -1):
+        assert intercept_error(session, "lite", "get_ranked_posts_v2", {**created, "top_votes": bad})["message"] == \
+            f"Assert Exception:top_votes = {bad} outside valid range [0:10]", bad
+    assert intercept_error(session, "lite", "get_ranked_posts", {**created, "top_votes": 3})["message"] == \
+        "Assert Exception:got an unexpected keyword argument 'top_votes'"
+    # no attested post in the result -> hivemind's own _v2 JSONB, unchanged
+    assert session.execute(text(
+        "SELECT lite_posts.intercept('bridge', 'get_post_v2', CAST(:p AS jsonb))::text"
+        " = hivemind_endpoints.bridge_api_get_post(CAST(:p AS jsonb), 1::SMALLINT)::text"),
+        {"p": json.dumps({"author": "realuser", "permlink": "c-new", "observer": "realuser"})}).scalar() is True
     session.execute(text("DELETE FROM hivemind_endpoints.stub_grayed"))
     session.commit()
 
     # lite.get_info: the capability probe; any other lite.* method is hivemind's unknown method
     info = intercept(session, "lite", "get_info", {})
+    assert isinstance(info, dict), info
     assert info.keys() == {"version", "modes", "render_base", "apps", "methods"}, info
     assert re.fullmatch(r"[0-9a-f]{7,8}", info["version"]), info
     assert info["modes"] == ["compat", "native"] and info["render_base"] == "https://hive.blog", info
     assert info["apps"] == {"posts": LP}, info
-    assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile"], info
+    lite_methods = ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile",
+                    "get_discussion_v2", "get_post_v2", "get_ranked_posts_v2", "get_account_posts_v2"]
+    assert info["methods"] == lite_methods, info
     # every method the node lists is documented in the OpenAPI spec
     spec_paths = json.loads((REPO_ROOT / "openapi" / "lite-api.json").read_text())["paths"]
     assert isinstance(info, dict), info
@@ -1134,6 +1237,16 @@ def test_lite_posts_attestation(haf_node, record_property):
         "Assert Exception:limit = 0 outside valid range [1:20]"
     # an L1 account (a gate too) is hivemind's listing, rendered as before
     assert intercept(session, "lite", "get_account_posts", {"sort": "posts", "account": "realuser"}) == [re_a, r_plain]
+    # the vote-free form: every row fetched vote-free, top_votes validated as hivemind does
+    assert intercept(session, "lite", "get_account_posts_v2",
+                     {"sort": "posts", **alice, "observer": "realuser", "top_votes": 2}) == \
+        [vote_free(p, None, []) for p in by_sort["posts"]]
+    assert intercept(session, "lite", "get_account_posts_v2", {"sort": "replies", **alice}) == \
+        [vote_free(p) for p in by_sort["replies"]]
+    assert intercept_error(session, "lite", "get_account_posts_v2", {"sort": "posts", **alice, "top_votes": 11})["message"] == \
+        "Assert Exception:top_votes = 11 outside valid range [0:10]"
+    assert intercept_error(session, "lite", "get_account_posts", {"sort": "posts", **alice, "top_votes": 2})["message"] == \
+        "Assert Exception:got an unexpected keyword argument 'top_votes'"
 
     def block_time(block: int) -> str:
         return session.execute(text("SELECT to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS')"
@@ -1190,8 +1303,8 @@ def test_lite_posts_attestation(haf_node, record_property):
         assert intercept(session, "bridge", "get_post", plain_ref) == stock(session, "bridge_api_get_post", plain_ref)
         assert intercept(session, "bridge", "get_profile", {"account": "gate1"}) is None
         info = intercept(session, "lite", "get_info", {})
-        assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts",
-                                   "get_profile", "get_frob"], info
+        assert isinstance(info, dict), info
+        assert info["methods"] == [*lite_methods, "get_frob"], info
         assert info["apps"] == {"posts": LP, "frob": "lite_ext"}, info
         assert info["extensions"] == [{"schema": "lite_ext", "version": "ext-1"}], info
 
