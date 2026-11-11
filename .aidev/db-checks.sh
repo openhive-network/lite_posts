@@ -9,8 +9,9 @@
 #
 # One case per step is appended to $L2_CHECK_OUT/cases.tsv (see run-checks.sh); the
 # e2e step also writes its pytest junit there. The harness (HAF's
-# tests/integration/haf-local-tools) is baked into the image at /haf_src and the two
-# apps this one installs on at /l2_framework and /lite_account by .aidev/runtime/Dockerfile.
+# tests/integration/haf-local-tools) is baked into the image at /haf_src and the three
+# apps this one installs on at /l2_framework, /lite_account and /reputation_tracker by
+# .aidev/runtime/Dockerfile.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 src="$PWD"
@@ -44,20 +45,68 @@ check_stages() {  # what
         echo "$1: lite_posts stages are '$stages', expected MASSIVE_PROCESSING then live"; return 1; }
 }
 
+# reputation_tracker's installer reads a version file generate_version_sql.sh writes from git,
+# which the image's checkout has not: install from a staged copy carrying one.
+install_reptracker() {
+    local stage
+    stage="$(mktemp -d)" || return 1
+    cp -r /reputation_tracker/. "$stage/" || return 1
+    [ -f "$stage/scripts/set_version_in_sql.pgsql" ] ||
+        echo "TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('aidev');" \
+            > "$stage/scripts/set_version_in_sql.pgsql"
+    "$stage/scripts/install_app.sh" "--postgres-url=$db_url"
+}
+
+table_count() {  # the lite reputation ledger's tables that exist and are registered with HAF
+    psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT count(*) FROM hafd.registered_tables
+         WHERE origin_table_schema = 'lite_posts'
+           AND origin_table_name IN ('lite_reputations', 'lite_active_votes', 'reputation_claims')"
+}
+
 step_install() {
-    # The framework, then lite_account (the app's install needs schemas l2 and
-    # lite_account), as the e2e does. The app install includes the hivemind serving seam
-    # (db/hivemind_wrapper.sql), which must install without hivemind in the database.
+    # The framework, then lite_account, then reputation_tracker (the app's install needs
+    # schemas l2 and lite_account and the reptracker_app context), as the e2e does. The app
+    # install includes the hivemind serving seam (db/hivemind_wrapper.sql), which must
+    # install without hivemind in the database.
     /l2_framework/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     /lite_account/scripts/install_app.sh "--postgres-url=$db_url" || return 1
+    # Before reputation_tracker: refused, naming its schema, and nothing left behind.
+    if scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-no-reptracker.log" 2>&1; then
+        cat "$out/install-no-reptracker.log"; echo "install without reputation_tracker succeeded"; return 1
+    fi
+    grep -q "reputation_tracker context 'reptracker_app' does not exist" "$out/install-no-reptracker.log" || {
+        cat "$out/install-no-reptracker.log"; echo "the refusal does not name reptracker_app"; return 1; }
+    [ "$(psql "$db_url" -tAc "SELECT hive.app_context_exists('lite_posts')")" = f ] || {
+        echo "the refused install left a lite_posts context"; return 1; }
+    install_reptracker || return 1
     scripts/install_app.sh "--postgres-url=$db_url" || return 1
     check_stages "fresh install" || return 1
+    local deps
+    deps=$(psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT string_agg(d.depends_on, ',' ORDER BY d.depends_on) FROM hafd.application_dependencies d
+         WHERE d.application = 'lite_posts'") || return 1
+    [ "$deps" = "l2,lite_account,reputation_tracker" ] || {
+        echo "lite_posts depends on '$deps', expected l2, lite_account and reputation_tracker"; return 1; }
+    [ "$(table_count)" = 3 ] || { echo "fresh install: the reputation tables are not all registered"; return 1; }
     # Reinstall over installed dependencies (what a haf_api_node `up` does): it must
     # notice the context and skip, not fail.
     scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-again.log" 2>&1 || {
         cat "$out/install-again.log"; echo "second install failed"; return 1; }
     grep -q 'already exists' "$out/install-again.log" || {
         cat "$out/install-again.log"; echo "second install did not report the existing context"; return 1; }
+    [ "$(psql "$db_url" -tAc "SELECT count(*) FROM hafd.application_dependencies
+                               WHERE application = 'lite_posts' AND depends_on = 'reputation_tracker'")" = 1 ] || {
+        echo "the reinstall lost the reputation_tracker dependency"; return 1; }
+    # A deployment that predates the reputation ledger gets its tables from the next install
+    # (lite_profiles, which reads one, is recreated by every install).
+    psql "$db_url" -v ON_ERROR_STOP=on -qc "DROP VIEW lite_posts.lite_profiles" || return 1
+    for t in lite_reputations lite_active_votes reputation_claims; do
+        psql "$db_url" -v ON_ERROR_STOP=on -qc "DROP TABLE lite_posts.$t" || return 1
+    done
+    scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-tables.log" 2>&1 || {
+        cat "$out/install-tables.log"; echo "install over a context without the reputation tables failed"; return 1; }
+    [ "$(table_count)" = 3 ] || { echo "the reinstall did not add the reputation tables"; return 1; }
     # A context created before the app declared stages: the reinstall gives it them.
     psql "$db_url" -v ON_ERROR_STOP=on -qc "UPDATE hafd.contexts SET stages = NULL WHERE name = 'lite_posts'" || return 1
     scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-stages.log" 2>&1 || {
@@ -76,10 +125,11 @@ step_e2e() {
     # applications dir (it provides the haf_node fixture); only ours are run.
     local apps=/haf_src/tests/integration/system/applications
     cp "$src"/tests/integration/*.py "$apps/" || return 1
-    # The staged test finds this repository through LITE_POSTS_DIR and the two apps it
-    # installs first through L2_FRAMEWORK_DIR / LITE_ACCOUNT_DIR (its file location
-    # would otherwise name the harness tree).
+    # The staged test finds this repository through LITE_POSTS_DIR and the three apps it
+    # installs first through L2_FRAMEWORK_DIR / LITE_ACCOUNT_DIR / REPUTATION_TRACKER_DIR
+    # (its file location would otherwise name the harness tree).
     export LITE_POSTS_DIR="$src" LITE_ACCOUNT_DIR=/lite_account L2_FRAMEWORK_DIR=/l2_framework \
+        REPUTATION_TRACKER_DIR=/reputation_tracker \
         HIVED_PATH=/home/hived/bin/hived GET_DEV_KEY_PATH=/home/hived/bin/get_dev_key \
         CLI_WALLET_PATH=/home/hived/bin/cli_wallet BLOCK_LOG_UTIL_PATH=/home/hived/bin/block_log_util \
         COMPRESS_BLOCK_LOG_PATH=/home/hived/bin/compress_block_log DB_URL="$db_url"
