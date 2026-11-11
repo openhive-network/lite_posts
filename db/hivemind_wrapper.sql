@@ -13,17 +13,20 @@
 --     prepended to the body of each attested post.
 --   native  (`lite.*`, same method names and parameters as `bridge.*`): the attested author
 --     (and any attested parent / reply reference / result-map key) becomes
---     did:lite:<name>, author_reputation a neutral 25, and the gate's reputation verdicts
---     are re-derived from that 25 (none): MUTED_REPUTATION (3) leaves
---     stats.muted_reasons (the key goes when nothing else is left), 'reputation-0' /
---     'reputation-1' leave blacklists, and stats.gray is true only while another mute
---     reason remains (community moderation / type / parent, community role mute).
+--     did:lite:<name>, author_reputation the lite author's (rep_log10 of its raw reputation
+--     in lite_reputations; a neutral 25 while it has none), and the gate's reputation
+--     verdicts are re-derived from it by hivemind's rules: MUTED_REPUTATION (3) in
+--     stats.muted_reasons only for a grayed lite author (the key goes when nothing is left),
+--     'reputation-0' / 'reputation-1' in blacklists for a displayed reputation below / equal
+--     to 1, and stats.gray is true while the lite author is grayed or another mute reason
+--     remains (community moderation / type / parent, community role mute).
 -- Votes: each of the four post calls also has a vote-free `_v2` form (`lite.*` and `bridge.*`,
 -- the counterpart's parameters plus `top_votes`), served by calling hivemind's endpoint with
 -- the votes mode its own `bridge.*_v2` methods use (1); every hivemind post object a wrapper
 -- adds (the created put-back, a lite author's listing) is fetched in the same mode. The
 -- rendering never touches the vote keys, so a lite post keeps the shape the mode gave it.
--- Both modes: bridge.get_ranked_posts sort=created puts back the current attested posts of
+-- Both modes: bridge.get_ranked_posts sort=created drops the posts of GRAYED lite authors, as
+-- hivemind drops a grayed L1 author's, and puts back the other current attested posts of
 -- GRAYED gates, which hivemind's created selection drops by author reputation (global and
 -- tag scope; see ranked_posts).
 -- Only a CURRENT attestation counts: a version the gate edited after the lite account
@@ -40,6 +43,7 @@ DROP FUNCTION IF EXISTS lite_posts.bridge_get_discussion(JSONB, BOOLEAN);
 DROP FUNCTION IF EXISTS lite_posts.serve_bridge(TEXT, JSONB, BOOLEAN);
 DROP FUNCTION IF EXISTS lite_posts.ranked_posts(JSONB);
 DROP FUNCTION IF EXISTS lite_posts.lite_account_posts(JSONB);
+DROP FUNCTION IF EXISTS lite_posts.render_post(JSONB, JSONB, BOOLEAN, TEXT);
 
 CREATE OR REPLACE FUNCTION lite_posts.render_base()
 RETURNS TEXT
@@ -66,8 +70,53 @@ AS $$
    AND ap.is_current
 $$;
 
--- One post object under _attested (as returned by attested_in). Pure: no table access.
-CREATE OR REPLACE FUNCTION lite_posts.render_post(_post JSONB, _attested JSONB, _native BOOLEAN, _render_base TEXT)
+-- hivemind's gray line: the largest raw reputation rep_log10 shows below 1.0 (is_grayed in
+-- hivemind's hive_accounts_view.sql).
+CREATE OR REPLACE FUNCTION lite_posts.gray_line()
+RETURNS BIGINT
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT -464800000000::BIGINT
+$$;
+
+-- lite account name -> raw reputation, for the lite authors named in _attested (as returned by
+-- attested_in) that have one; NULL when none has.
+CREATE OR REPLACE FUNCTION lite_posts.reputations_in(_attested JSONB)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+SET search_path TO lite_posts, public
+AS $$
+  SELECT jsonb_object_agg(lr.name, lr.reputation)
+  FROM lite_reputations lr
+  WHERE lr.name IN (SELECT a.value FROM jsonb_each_text(_attested) AS a)
+$$;
+
+-- _posts (a JSONB array of post objects) without the current attested posts of grayed lite
+-- authors, in order.
+CREATE OR REPLACE FUNCTION lite_posts.drop_grayed_lite(_posts JSONB)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+SET search_path TO lite_posts, public
+AS $$
+  SELECT COALESCE(jsonb_agg(p.post ORDER BY p.ord), '[]'::JSONB)
+  FROM jsonb_array_elements(_posts) WITH ORDINALITY AS p(post, ord)
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM attested_posts ap
+    JOIN lite_reputations lr ON lr.name = ap.lite_author
+    WHERE ap.l1_author = p.post->>'author'
+      AND ap.permlink = p.post->>'permlink'
+      AND ap.is_current
+      AND lr.reputation <= gray_line())
+$$;
+
+-- One post object under _attested (as returned by attested_in) and _reputations (as returned
+-- by reputations_in; native mode). Pure: no table access.
+CREATE OR REPLACE FUNCTION lite_posts.render_post(_post JSONB, _attested JSONB, _native BOOLEAN, _render_base TEXT,
+                                                  _reputations JSONB DEFAULT NULL)
 RETURNS JSONB
 LANGUAGE plpgsql
 IMMUTABLE
@@ -77,6 +126,10 @@ DECLARE
   __lite    TEXT := _attested->>__key;
   __pkey    TEXT;
   __reasons JSONB;
+  __raw     BIGINT;
+  __rep     NUMERIC;
+  __grayed  BOOLEAN;
+  __verdict TEXT;
 BEGIN
   IF NOT _native THEN
     IF __lite IS NOT NULL THEN
@@ -91,8 +144,14 @@ BEGIN
 
   IF __lite IS NOT NULL THEN
     _post := jsonb_set(_post, '{author}', to_jsonb('did:lite:' || __lite));
-    _post := jsonb_set(_post, '{author_reputation}', to_jsonb(25));  -- no L1 reputation backs a lite author
-    -- the gate's reputation verdicts go with its reputation; 25 earns none of them
+    -- the lite author's reputation; a neutral 25 while no counted vote has given it one
+    __raw := (_reputations->>__lite)::BIGINT;
+    __rep := CASE WHEN __raw IS NULL THEN 25 ELSE hivemind_postgrest_utilities.rep_log10(__raw) END;
+    __grayed := COALESCE(__raw <= lite_posts.gray_line(), False);
+    _post := jsonb_set(_post, '{author_reputation}', to_jsonb(__rep));
+    -- the gate's reputation verdicts go with its reputation; the lite author's own are
+    -- re-derived as hivemind's create_bridge_post_object derives them
+    __verdict := CASE WHEN __rep < 1 THEN 'reputation-0' WHEN __rep = 1 THEN 'reputation-1' END;
     IF jsonb_typeof(_post->'blacklists') = 'array' THEN
       _post := jsonb_set(_post, '{blacklists}', COALESCE(
         (SELECT jsonb_agg(b.entry ORDER BY b.ord)
@@ -100,10 +159,17 @@ BEGIN
          WHERE b.entry NOT IN ('"reputation-0"'::JSONB, '"reputation-1"'::JSONB)),
         '[]'::JSONB));
     END IF;
+    IF __verdict IS NOT NULL THEN
+      _post := jsonb_set(_post, '{blacklists}', COALESCE(_post->'blacklists', '[]'::JSONB) || to_jsonb(__verdict));
+    END IF;
     IF jsonb_typeof(_post->'stats') = 'object' THEN
       __reasons := (SELECT jsonb_agg(r.reason ORDER BY r.ord)
                     FROM jsonb_array_elements(_post->'stats'->'muted_reasons') WITH ORDINALITY AS r(reason, ord)
                     WHERE r.reason <> '3'::JSONB);   -- MUTED_REPUTATION
+      IF __grayed THEN   -- in hivemind's place: after the mask's reasons, before the role mute (4)
+        __reasons := (SELECT jsonb_agg(r.reason ORDER BY (r.reason #>> '{}')::INT)
+                      FROM jsonb_array_elements(COALESCE(__reasons, '[]'::JSONB) || '[3]'::JSONB) AS r(reason));
+      END IF;
       _post := jsonb_set(_post, '{stats}', (_post->'stats') - 'muted_reasons'
         || CASE WHEN __reasons IS NULL THEN '{}'::JSONB ELSE jsonb_build_object('muted_reasons', __reasons) END
         || jsonb_build_object('gray', __reasons IS NOT NULL));
@@ -137,8 +203,9 @@ LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
-  __attested JSONB;
-  __base     TEXT := lite_posts.render_base();
+  __attested    JSONB;
+  __reputations JSONB;
+  __base        TEXT := lite_posts.render_base();
 BEGIN
   IF jsonb_typeof(_posts) IS DISTINCT FROM 'array' THEN
     RETURN _posts;
@@ -147,7 +214,10 @@ BEGIN
   IF __attested IS NULL THEN
     RETURN _posts;
   END IF;
-  RETURN (SELECT jsonb_agg(lite_posts.render_post(p.post, __attested, _native, __base) ORDER BY p.ord)
+  IF _native THEN
+    __reputations := lite_posts.reputations_in(__attested);
+  END IF;
+  RETURN (SELECT jsonb_agg(lite_posts.render_post(p.post, __attested, _native, __base, __reputations) ORDER BY p.ord)
           FROM jsonb_array_elements(_posts) WITH ORDINALITY AS p(post, ord));
 END
 $$;
@@ -174,8 +244,9 @@ LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
-  __attested JSONB;
-  __base     TEXT := lite_posts.render_base();
+  __attested    JSONB;
+  __reputations JSONB;
+  __base        TEXT := lite_posts.render_base();
 BEGIN
   IF jsonb_typeof(_discussion) IS DISTINCT FROM 'object' THEN
     RETURN _discussion;
@@ -184,11 +255,14 @@ BEGIN
   IF __attested IS NULL THEN
     RETURN _discussion;
   END IF;
+  IF _native THEN
+    __reputations := lite_posts.reputations_in(__attested);
+  END IF;
   RETURN (SELECT jsonb_object_agg(
                    CASE WHEN _native AND __attested ? d.key
                         THEN 'did:lite:' || (__attested->>d.key) || '/' || (d.value->>'permlink')
                         ELSE d.key END,
-                   lite_posts.render_post(d.value, __attested, _native, __base))
+                   lite_posts.render_post(d.value, __attested, _native, __base, __reputations))
           FROM jsonb_each(_discussion) AS d);
 END
 $$;
@@ -251,20 +325,27 @@ BEGIN
 END
 $$;
 
--- bridge_api_get_ranked_posts, plus, for sort=created, the current attested posts of grayed
--- gates. hivemind's created selection drops every post of a grayed author unconditionally
--- (global and tag scope; its community scope does not, and there this adds nothing), which
--- would take every lite post a shared gate relayed out of `created` once the gate's
--- reputation falls. The put-back rows follow hivemind's own phase one otherwise: live root
--- posts, the start_author/start_permlink cursor (post id), the community (not pinned) or
--- tag, the observer's muted accounts, muted_reasons_filter (but for the reputation bit, a
--- lite author is never muted by reputation), `limit`; they are rendered by
--- bridge_api_get_post (truncate_body applied the same way), merged in hivemind's order
--- (pinned first, then post id descending) and the whole trimmed to `limit`.
--- Without a grayed gate this is one bridge_gates x hive_accounts_view lookup on top of
--- hivemind's call, and the result is hivemind's JSONB, unchanged. tag=my (the observer's
--- communities) is not covered. _votes_mode is hivemind's (0: active_votes, 1: vote-free with
--- top_votes), used for hivemind's call and every put-back post alike.
+-- bridge_api_get_ranked_posts, with sort=created judged by the lite author's reputation where a
+-- post has one:
+--   - the current attested posts of GRAYED lite authors are dropped, in every scope (as
+--     hivemind drops a grayed L1 author's outside communities and gray-marks it inside), even
+--     when the gate is not grayed; the page is refilled from hivemind past the last post it
+--     returned, so `limit` still holds while there are posts;
+--   - the current attested posts of GRAYED gates whose lite author is not grayed are put
+--     back. hivemind's created selection drops every post of a grayed author unconditionally
+--     (global and tag scope; its community scope does not, and there this adds nothing),
+--     which would take every lite post a shared gate relayed out of `created` once the gate's
+--     reputation falls. The put-back rows follow hivemind's own phase one otherwise: live root
+--     posts, the start_author/start_permlink cursor (post id), the community (not pinned) or
+--     tag, the observer's muted accounts, muted_reasons_filter (its reputation bit, 8, judged
+--     against the lite author: a grayed one is never put back), `limit`; they are rendered by
+--     bridge_api_get_post (truncate_body applied the same way), merged in hivemind's order
+--     (pinned first, then post id descending) and the whole trimmed to `limit`.
+-- Without a grayed gate or grayed lite author this is one bridge_gates x hive_accounts_view
+-- lookup and one lite_reputations index probe on top of hivemind's call, and the result is
+-- hivemind's JSONB, unchanged. tag=my (the observer's communities) gets the drop, not the
+-- put-back. _votes_mode is hivemind's (0: active_votes, 1: vote-free with top_votes), used for
+-- hivemind's calls and every put-back post alike.
 CREATE OR REPLACE FUNCTION lite_posts.ranked_posts(_params JSONB, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -272,6 +353,8 @@ STABLE
 AS $$
 DECLARE
   __posts        JSONB := hivemind_endpoints.bridge_api_get_ranked_posts(_params, _votes_mode);
+  __page         JSONB;
+  __grayed_gate  BOOLEAN;
   __p            JSONB;
   __votes        JSONB;
   __tag          TEXT;
@@ -292,20 +375,39 @@ BEGIN
     ELSE '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "top_votes": "number", "truncate_body": "number"}'
     END)::JSON,
     1, '{"start_permlink": "permlink must be string"}'::JSONB);
-  IF __p->>'sort' IS DISTINCT FROM 'created' OR NOT EXISTS (
-       SELECT 1
-       FROM lite_posts.bridge_gates g
-       JOIN hivemind_app.hive_accounts_view ha ON ha.name = g.account_name
-       WHERE ha.is_grayed) THEN
+  IF __p->>'sort' IS DISTINCT FROM 'created' THEN
+    RETURN __posts;
+  END IF;
+  __grayed_gate := EXISTS (
+    SELECT 1
+    FROM lite_posts.bridge_gates g
+    JOIN hivemind_app.hive_accounts_view ha ON ha.name = g.account_name
+    WHERE ha.is_grayed);
+  IF NOT __grayed_gate AND NOT EXISTS (
+       SELECT 1 FROM lite_posts.lite_reputations lr WHERE lr.reputation <= lite_posts.gray_line()) THEN
     RETURN __posts;
   END IF;
 
+  __limit := COALESCE((__p->>'limit')::NUMERIC::INT, least(20, hivemind_postgrest_utilities.get_max_posts_per_call_limit()));
+  -- each refill pages on from hivemind's last post, so this ends once hivemind has no more
+  __page := __posts;
+  __posts := lite_posts.drop_grayed_lite(__page);
+  WHILE jsonb_array_length(__posts) < __limit AND jsonb_array_length(__page) >= __limit LOOP
+    __page := hivemind_endpoints.bridge_api_get_ranked_posts(jsonb_strip_nulls(__p) || jsonb_build_object(
+      'start_author', __page->-1->>'author', 'start_permlink', __page->-1->>'permlink', 'limit', __limit), _votes_mode);
+    __posts := __posts || lite_posts.drop_grayed_lite(__page);
+  END LOOP;
+  IF jsonb_array_length(__posts) > __limit THEN
+    __posts := (SELECT jsonb_agg(p.post ORDER BY p.ord)
+                FROM jsonb_array_elements(__posts) WITH ORDINALITY AS p(post, ord)
+                WHERE p.ord <= __limit);
+  END IF;
+
   __tag := COALESCE(__p->>'tag', '');
-  IF __tag = 'my' THEN
+  IF NOT __grayed_gate OR __tag = 'my' THEN
     RETURN __posts;
   END IF;
   __observer := COALESCE(__p->>'observer', '');
-  __limit := COALESCE((__p->>'limit')::NUMERIC::INT, least(20, hivemind_postgrest_utilities.get_max_posts_per_call_limit()));
   __truncate := COALESCE((__p->>'truncate_body')::NUMERIC::INT, 0);
   IF jsonb_typeof(__p->'muted_reasons_filter') = 'array' THEN
     __mask := (SELECT bit_or(1 << r::INT) FROM jsonb_array_elements_text(__p->'muted_reasons_filter') AS r);
@@ -343,6 +445,9 @@ BEGIN
       JOIN hivemind_app.live_posts_view hp ON hp.author_id = ha.id AND hp.permlink_id = hpd.id
       WHERE ap.is_current
         AND ha.is_grayed
+        AND NOT EXISTS (
+              SELECT 1 FROM lite_posts.lite_reputations lr
+              WHERE lr.name = ap.lite_author AND lr.reputation <= lite_posts.gray_line())
         AND (__post_id = 0 OR hp.id < __post_id)
         AND (__community_id IS NULL OR (hp.community_id = __community_id AND NOT hp.is_pinned))
         AND (__tag_id IS NULL OR EXISTS (
@@ -383,8 +488,9 @@ $$;
 -- Per lite account, what lite.get_profile reports: the registration (lite_account's registry,
 -- block time from lite_account's own context, which has always processed that block), and
 -- over its current attested posts not deleted by the gate: their count, the gates that carry
--- them, and the block time of the latest attestation; and its rewards ledger totals per
--- gateway (HBD, paid-out author rewards; {} while none). `id` is app-local: -1 minus the first
+-- them, and the block time of the latest attestation; its rewards ledger totals per
+-- gateway (HBD, paid-out author rewards; {} while none); and its raw reputation from the lite
+-- reputation ledger (0 while none) with hivemind's gray verdict on it. `id` is app-local: -1 minus the first
 -- 28 bits of md5(name), stable across installs and negative, so never a hivemind account id
 -- (two lite accounts may, rarely, share one). A view so hivemind's role needs no grant on
 -- lite_account or the HAF block tables.
@@ -399,8 +505,11 @@ CREATE OR REPLACE VIEW lite_posts.lite_profiles AS
          s.post_count,
          s.gates,
          COALESCE((SELECT jsonb_object_agg(rt.gateway, rt.hbd_total ORDER BY rt.gateway)
-                   FROM lite_posts.reward_totals rt WHERE rt.attester = la.name), '{}'::JSONB) AS rewards
+                   FROM lite_posts.reward_totals rt WHERE rt.attester = la.name), '{}'::JSONB) AS rewards,
+         COALESCE(lr.reputation, 0)                               AS reputation,
+         COALESCE(lr.reputation, 0) <= lite_posts.gray_line()     AS is_grayed
   FROM lite_account.lite_accounts la
+  LEFT JOIN lite_posts.lite_reputations lr ON lr.name = la.name
   CROSS JOIN LATERAL (
     SELECT count(*)::INT AS post_count,
            max(ap.attested_block) AS last_block,
@@ -545,7 +654,8 @@ END
 $$;
 
 -- lite.get_profile. account = did:lite:<name> (named parameters): a hivemind-shaped profile
--- from lite_profiles: reputation 25, no blacklists, follow stats 0 and the per-gateway
+-- from lite_profiles: reputation rep_log10 of the lite author's raw reputation (25 while it
+-- has none), no blacklists, follow stats 0 and the per-gateway
 -- rewards totals, `active` the latest
 -- current attestation (the registration while there is none), metadata.profile naming the
 -- gates; an unregistered name (or any other DID) gets hivemind's "account does not exist"
@@ -578,7 +688,7 @@ BEGIN
       'created',    to_char(__lp.created_at, 'YYYY-MM-DD"T"HH24:MI:SS'),
       'active',     to_char(COALESCE(__lp.active_at, __lp.created_at), 'YYYY-MM-DD"T"HH24:MI:SS'),
       'post_count', __lp.post_count,
-      'reputation', 25,
+      'reputation', hivemind_postgrest_utilities.rep_log10(__lp.reputation),
       'blacklists', '[]'::JSONB,
       'stats',      jsonb_build_object('rank', 0, 'following', 0, 'followers', 0, 'rewards', __lp.rewards),
       'metadata',   jsonb_build_object('profile', jsonb_build_object(
@@ -860,7 +970,7 @@ BEGIN
   INSERT INTO lite_posts.app_config (key, value) VALUES ('hivemind_role', __role)
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
   EXECUTE format('GRANT USAGE ON SCHEMA lite_posts TO %I', __role);
-  EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.bridge_gates, lite_posts.app_config, lite_posts.lite_profiles TO %I', __role);
+  EXECUTE format('GRANT SELECT ON lite_posts.attested_posts, lite_posts.bridge_gates, lite_posts.app_config, lite_posts.lite_profiles, lite_posts.lite_reputations TO %I', __role);
   EXECUTE format('GRANT EXECUTE ON FUNCTION
       lite_posts.intercept(TEXT, TEXT, JSONB),
       lite_posts.serve_bridge(TEXT, JSONB, BOOLEAN, SMALLINT),
@@ -876,8 +986,11 @@ BEGIN
       lite_posts.render_discussion(JSONB, BOOLEAN),
       lite_posts.render_posts(JSONB, BOOLEAN),
       lite_posts.render_one(JSONB, BOOLEAN),
-      lite_posts.render_post(JSONB, JSONB, BOOLEAN, TEXT),
+      lite_posts.render_post(JSONB, JSONB, BOOLEAN, TEXT, JSONB),
       lite_posts.attested_in(JSONB),
+      lite_posts.reputations_in(JSONB),
+      lite_posts.drop_grayed_lite(JSONB),
+      lite_posts.gray_line(),
       lite_posts.render_base(),
       lite_posts.custom_json_id()
     TO %I', __role);

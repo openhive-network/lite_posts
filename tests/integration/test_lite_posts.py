@@ -1,7 +1,7 @@
 """Testnet integration test for the lite_posts app (M2 — bridged-comment attestation).
 
-Exercises the whole flow end to end against a testnet HAF with all three apps installed
-(l2_framework `l2`, lite_account, lite_posts):
+Exercises the whole flow end to end against a testnet HAF with all four apps installed
+(l2_framework `l2`, lite_account, reputation_tracker `reptracker_app`, lite_posts):
 
   1. a GATE (an L1 account) self-registers via `register_gate`, authorized by its OWN L1
      posting key (did:hive fast path) -- a wrong signer must fail.
@@ -51,6 +51,18 @@ row per bridged post (hbd_value = the comment_reward_operation's total_payout_va
 for the gate's own post; reward_totals one row per gate; lite.get_profile carries the totals
 as stats.rewards ({} for bob); re-running the payout range changes nothing.
 
+Lite reputation ledger (phase 8, against the real reputation_tracker): a fresh gate's only
+post, attested by carol, is voted -- an upvote, the same vote changed, a downvote from a voter
+below carol and one from a voter above her -- and, driving all four loops block by block,
+carol's raw lite reputation equals the gate's reputation_tracker reputation after every
+block (the gate is the L1 control author: the same votes, credited to both). Votes on a
+never-attested post and before an attestation count nothing; a gate delete and a
+retract_post undo the post's counted votes (a vote after the retraction counts nothing); the
+whole chain re-indexed as one range gives the block-by-block tables. Phase 9 serves it:
+native author_reputation and verdicts, lite.get_profile, and sort=created dropping a grayed
+lite author's posts (refilling the page) while a grayed gate's put-back keeps only the posts
+of non-grayed lite authors.
+
 Hivemind serving seam (phase 4 and the end of phase 5, against a stubbed hivemind_endpoints):
   lite_posts.intercept returns NULL for what it does not serve, renders bridge.* /
   condenser_api.* in compat mode (attribution header) and lite.* in native mode (DIDs, no
@@ -74,6 +86,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -91,13 +104,15 @@ from sqlalchemy.sql import text
 from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
 from haf_local_tools.system.haf import connect_nodes
 
-# This repo (lite_posts) and its two dependency checkouts. Env vars because run_e2e_test.sh
+# This repo (lite_posts) and its three dependency checkouts. Env vars because run_e2e_test.sh
 # copies this test out of the repo into the HAF tree, so __file__ no longer points here.
 REPO_ROOT = Path(os.getenv("LITE_POSTS_DIR", Path(__file__).resolve().parents[2]))
 L2_FRAMEWORK_DIR = Path(os.getenv("L2_FRAMEWORK_DIR", REPO_ROOT.parent / "l2_framework"))
 LITE_ACCOUNT_DIR = Path(os.getenv("LITE_ACCOUNT_DIR", REPO_ROOT.parent / "lite_account"))
+REPUTATION_TRACKER_DIR = os.getenv("REPUTATION_TRACKER_DIR", "")
 LP_SCHEMA = "lite_posts"      # schema / HAF context (fixed)
 LA_SCHEMA = "lite_account"
+RT_SCHEMA = "reptracker_app"  # reputation_tracker's schema / context (its install default)
 # custom_json ids (= in-body `app`; LP is also the json_metadata marker key). Overridable
 # so the test can run in a separate on-chain namespace (e.g. lite_posts_test), exactly
 # as a test deployment would.
@@ -108,29 +123,58 @@ LA = os.getenv("LITE_ACCOUNT_APP_ID", LA_SCHEMA)
 # --------------------------------------------------------------------------- #
 # install / drive
 # --------------------------------------------------------------------------- #
+def install_reptracker(url: str) -> None:
+    """Install reputation_tracker from a staged copy of REPUTATION_TRACKER_DIR: its installer
+    reads a version file that generate_version_sql.sh writes from git, which a read-only or
+    .git-less checkout cannot give."""
+    stage = Path(tempfile.mkdtemp()) / "reputation_tracker"
+    shutil.copytree(REPUTATION_TRACKER_DIR, stage, ignore=shutil.ignore_patterns(".git"))
+    version = stage / "scripts" / "set_version_in_sql.pgsql"
+    if not version.exists():
+        version.write_text("TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('e2e');\n")
+    # it creates its schema as reptracker_owner, a HAF application owner: HAF's own database
+    # grants that group CREATE, the harness's per-test database does not
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-c",
+                    "DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO hive_applications_owner_group',"
+                    " current_database()); END $$"], check=True)
+    subprocess.run([str(stage / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
+
+
 def install_apps(haf_node) -> None:
-    """Install l2_framework (schema `l2`), then lite_account, then lite_posts."""
+    """Install l2_framework (schema `l2`), lite_account, reputation_tracker, then lite_posts."""
     url = haf_node.database_url
-    for d, app_id in ((L2_FRAMEWORK_DIR, None), (LITE_ACCOUNT_DIR, LA), (REPO_ROOT, LP)):
+    for d, app_id in ((L2_FRAMEWORK_DIR, None), (LITE_ACCOUNT_DIR, LA)):
         args = [str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}"]
         if app_id is not None:
             args.append(f"--app-id={app_id}")
         subprocess.run(args, check=True)
+    install_reptracker(url)
+    subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={LP}"],
+                   check=True)
 
 
-def _run_loop(url: str, schema: str, head: int) -> None:
+def _run_loop(url: str, schema: str, head: int, role: str | None = None) -> None:
     with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False) as f:
+        if role is not None:
+            f.write(f"SET ROLE {role};\n")
         f.write(f"SET search_path TO {schema}, hive, hafd, public;\n")
         f.write(f"CALL main('{schema}'::hive.context_name, {head});\n")
         path = f.name
     subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-f", path], check=True)
 
 
-def drive_to_head(haf_node, head: int) -> None:
+def drive_dependencies(haf_node: Any, head: int) -> None:
     # dependency order: framework (L1 authority) -> lite_account (lite authority) ->
-    # lite_posts (indexes gate comments + processes attestations).
+    # reputation_tracker (L1 reputation; its own role, as its process_blocks.sh runs it)
     _run_loop(haf_node.database_url, "l2", head)
     _run_loop(haf_node.database_url, LA_SCHEMA, head)
+    _run_loop(haf_node.database_url, RT_SCHEMA, head, role="reptracker_owner")
+
+
+def drive_to_head(haf_node: Any, head: int) -> None:
+    # the dependencies, then lite_posts (indexes gate comments + processes attestations +
+    # counts the votes on attested posts); HAF never lets it run ahead of them.
+    drive_dependencies(haf_node, head)
     _run_loop(haf_node.database_url, LP_SCHEMA, head)
 
 
@@ -260,6 +304,33 @@ def receipt_errors(session, after_block: int) -> list[str]:
         {"b": after_block}).fetchall()]
 
 
+def lite_rep(session: Any, name: str) -> tuple[int, bool] | None:
+    """(reputation, is_implicit) of a lite account in the lite reputation ledger, or None."""
+    row = session.execute(text("SELECT reputation, is_implicit FROM lite_posts.lite_reputations WHERE name = :n"),
+                          {"n": name}).one_or_none()
+    return None if row is None else (row[0], row[1])
+
+
+def l1_rep(session: Any, name: str) -> tuple[int, bool] | None:
+    """(reputation, is_implicit) of an L1 account as reputation_tracker computed it, or None."""
+    row = session.execute(text(
+        f"SELECT ar.reputation, ar.is_implicit FROM {RT_SCHEMA}.account_reputations ar"
+        " JOIN hive.accounts_view av ON av.id = ar.account_id WHERE av.name = :n"), {"n": name}).one_or_none()
+    return None if row is None else (row[0], row[1])
+
+
+def lite_rep_value(session: Any, name: str) -> int:
+    """The raw lite reputation of a lite account that has one."""
+    row = lite_rep(session, name)
+    assert row is not None, name
+    return row[0]
+
+
+def counted_votes(session: Any, l1_author: str, permlink: str) -> int:
+    return int(session.execute(text("SELECT count(*) FROM lite_posts.lite_active_votes WHERE l1_author = :a AND permlink = :p"),
+                           {"a": l1_author, "p": permlink}).scalar())
+
+
 def receipt_counts(session, after_block: int) -> dict:
     rows = session.execute(text(
         "SELECT status, count(*) FROM lite_posts.l2_receipts WHERE block_num > :b GROUP BY status"),
@@ -297,13 +368,39 @@ BEGIN RETURN hivemind_postgrest_utilities.raise_parameter_validation_exception(
 CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_posts (
   ord INT PRIMARY KEY, root TEXT NOT NULL, ranked BOOLEAN NOT NULL, post JSONB NOT NULL);
 GRANT SELECT ON hivemind_endpoints.stub_posts TO PUBLIC;
--- the authors whose reputation the stub puts below hivemind's gray line
+-- the authors whose reputation the stub puts below hivemind's gray line, and per-author raw
+-- reputations (0 for anyone else)
 CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_grayed (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_reputations (name TEXT PRIMARY KEY, reputation BIGINT NOT NULL);
 
+-- hivemind's own (hivemind_postgrest_utilities/rep_log10.sql)
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.rep_log10(IN _rep BIGINT)
+  RETURNS NUMERIC
+  LANGUAGE sql
+  IMMUTABLE
+AS
+$BODY$
+  SELECT CASE WHEN _rep = 0 THEN 25::NUMERIC ELSE
+    ROUND((
+      (CASE WHEN _rep < 0 THEN -1 ELSE 1 END)
+      * GREATEST(
+          FLOOR(LOG(ABS(_rep::FLOAT8)))
+          + ( (LOG(FLOOR(ABS(_rep::FLOAT8) / 10^(FLOOR(LOG(ABS(_rep::FLOAT8))) - 3))) + 1e-8)
+            - FLOOR(LOG(FLOOR(ABS(_rep::FLOAT8) / 10^(FLOOR(LOG(ABS(_rep::FLOAT8))) - 3))) + 1e-8) )
+          - 9, 0) * 9 + 25
+    )::NUMERIC, 2)
+  END
+$BODY$;
+
+-- is_grayed by hivemind's line (hive_accounts_view.sql)
 CREATE OR REPLACE VIEW hivemind_app.hive_accounts_view AS
-  SELECT dense_rank() OVER (ORDER BY a.name)::INT AS id, a.name,
-         EXISTS (SELECT 1 FROM hivemind_endpoints.stub_grayed g WHERE g.name = a.name) AS is_grayed
-  FROM (SELECT DISTINCT post->>'author' AS name FROM hivemind_endpoints.stub_posts) a;
+  SELECT r.id, r.name, r.reputation, r.reputation <= -464800000000 AS is_grayed
+  FROM (
+    SELECT dense_rank() OVER (ORDER BY a.name)::INT AS id, a.name,
+           COALESCE((SELECT sr.reputation FROM hivemind_endpoints.stub_reputations sr WHERE sr.name = a.name),
+                    CASE WHEN EXISTS (SELECT 1 FROM hivemind_endpoints.stub_grayed g WHERE g.name = a.name)
+                         THEN -464800000000 ELSE 0 END) AS reputation
+    FROM (SELECT DISTINCT post->>'author' AS name FROM hivemind_endpoints.stub_posts) a) r;
 CREATE OR REPLACE VIEW hivemind_app.hive_permlink_data AS
   SELECT ord AS id, post->>'permlink' AS permlink FROM hivemind_endpoints.stub_posts;
 CREATE OR REPLACE VIEW hivemind_app.hive_communities AS
@@ -439,7 +536,7 @@ BEGIN
       AND (__tag = '' OR (__comm AND post->>'community' = __tag)
            OR (NOT __comm AND COALESCE(post->'json_metadata'->'tags' ? __tag, False)))
       AND NOT (_params->>'sort' = 'created' AND NOT __comm
-               AND post->>'author' IN (SELECT name FROM hivemind_endpoints.stub_grayed))
+               AND post->>'author' IN (SELECT name FROM hivemind_app.hive_accounts_view WHERE is_grayed))
     ORDER BY ord
     LIMIT COALESCE((_params->>'limit')::INT, 20)) r), '[]');
 END $f$;
@@ -658,7 +755,12 @@ def header(lite: str, gate: str, url: str) -> str:
 # --------------------------------------------------------------------------- #
 # test
 # --------------------------------------------------------------------------- #
+# phases 1-7 alone take most of the harness's default 600 s; the reputation phases drive all
+# four loops block by block on top of that
+@pytest.mark.timeout(1800)
 def test_lite_posts_attestation(haf_node, record_property):
+    if not REPUTATION_TRACKER_DIR:
+        pytest.fail("REPUTATION_TRACKER_DIR must name a reputation_tracker checkout (installed before lite_posts)")
     init_node = tt.InitNode()
     apply_block_log_type_to_monolithic_workaround(init_node)
     init_node.run()
@@ -1389,8 +1491,7 @@ def test_lite_posts_attestation(haf_node, record_property):
         raise AssertionError("HAF irreversible block did not reach h6")
 
     # dependencies first (block by block, as before); lite_posts itself is still at h5
-    _run_loop(haf_node.database_url, "l2", h6)
-    _run_loop(haf_node.database_url, LA_SCHEMA, h6)
+    drive_dependencies(haf_node, h6)
     assert session.execute(text("SELECT hive.app_get_current_block_num(:c)"), {"c": LP_SCHEMA}).scalar() == h5
     # give lite_posts a batching stage that kicks in 2+ blocks behind: [h5+1 .. h6] becomes
     # one range (the shipped stage batches only 101+ blocks behind, more than this phase has)
@@ -1506,3 +1607,242 @@ def test_lite_posts_attestation(haf_node, record_property):
     session.execute(text("SELECT lite_posts.index_rewards(:a, :b)"), {"a": h7 + 1, "b": h7_paid})
     session.commit()
     assert ledger() == (rows, totals)
+
+    # alice's attested posts were voted above: her votes count toward her lite reputation,
+    # the vote on her retracted, never-attested p-retract does not
+    assert lite_rep_value(session, "alice") > 0
+    assert counted_votes(session, "gate1", "p-retract") == 0
+
+    # ===================================================================== #
+    # Phase 8: the lite reputation ledger against reputation_tracker. gate4 is a fresh gate
+    # whose ONLY post is carol's attested p-rep, so every vote on it is credited both to gate4
+    # (by reputation_tracker) and to carol (by lite_posts): gate4 is the L1 control author.
+    # rlo's reputation is below carol's (a dust upvote), rhi's above it (the voter's upvote, as
+    # carol gets, plus rlo's).
+    # ===================================================================== #
+    gate4_post = tt.Account("gate4", secret="posting")
+    wallet.api.create_account_with_keys("initminer", "gate4", "{}",
+                                        gate_owner.public_key, gate_owner.public_key,
+                                        gate4_post.public_key, gate_owner.public_key)
+    wallet.api.transfer_to_vesting("initminer", "gate4", tt.Asset.Test(100))
+    wallet.api.import_key(gate4_post.private_key)
+    for name in ("rlo", "rhi"):   # stake enough for their downvotes to clear the vote dust threshold
+        wallet.api.create_account("initminer", name, "{}")
+        wallet.api.transfer_to_vesting("initminer", name, tt.Asset.Test(500_000))
+    carol_owner, carol_post = tt.Account("carol", secret="o"), tt.Account("carol", secret="p")
+    dave_owner, dave_post = tt.Account("dave", secret="o"), tt.Account("dave", secret="p")
+    for a in (carol_post, dave_post):
+        wallet.api.import_key(a.private_key)
+    exp = future_iso(init_node)
+    for name, owner, post in (("carol", carol_owner, carol_post), ("dave", dave_owner, dave_post)):
+        broadcast(LA, unsigned_tx(LA, [register_account_op(name, authority([owner.public_key]),
+                                                           authority([post.public_key]))], exp))
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate4")], exp, [gate4_post.public_key]))
+    init_node.wait_number_of_blocks(1)
+
+    post_comment("rlo", "rlo-post", json.dumps({"tags": TAGS}))
+    post_comment("rhi", "rhi-post", json.dumps({"tags": TAGS}))
+    wallet.api.vote("gate2", "rlo", "rlo-post", 100)
+    wallet.api.vote("initminer", "rhi", "rhi-post", 100)
+    wallet.api.vote(voter, "rhi", "rhi-post", 100)
+    init_node.wait_number_of_blocks(1)
+    wallet.api.vote("rlo", "rhi", "rhi-post", 100)
+    post_comment("gate4", "p-rep", marked_meta("carol"))
+    for pl in ("p-rep-unatt", "p-rep-late", "p-rep-del", "p-rep-ret"):
+        post_comment("gate1", pl, marked_meta("dave"))
+    exp = future_iso(init_node)
+    attest("carol", "gate4", "p-rep", ch, carol_post.public_key)
+    attest("dave", "gate1", "p-rep-del", ch, dave_post.public_key)
+    attest("dave", "gate1", "p-rep-ret", ch, dave_post.public_key)
+    init_node.wait_number_of_blocks(1)
+    wallet.api.vote(voter, "gate1", "p-rep-unatt", 100)   # never attested: gate1's alone
+    wallet.api.vote(voter, "gate1", "p-rep-late", 50)     # before its attestation: gate1's alone
+    drive()
+    assert lite_rep(session, "carol") is None and l1_rep(session, "gate4") is None
+    assert lite_rep(session, "dave") is None
+    assert counted_votes(session, "gate1", "p-rep-unatt") == counted_votes(session, "gate1", "p-rep-late") == 0
+    rhi_rep = l1_rep(session, "rhi")
+    assert rhi_rep is not None and rhi_rep[0] > 0 and rhi_rep[1] is False
+    assert l1_rep(session, "rlo") == (0, False)
+
+    exp = future_iso(init_node)
+    attest("dave", "gate1", "p-rep-late", ch, dave_post.public_key)
+    h8 = drive()
+    assert attested_row(session, "gate1", "p-rep-late")["is_current"] is True
+    assert lite_rep(session, "dave") is None   # the earlier vote stays gate1's
+
+    # parity: the same votes at gate4 (L1, reputation_tracker) and carol (lite), block by block
+    wallet.api.vote(voter, "gate4", "p-rep", 30)
+    init_node.wait_number_of_blocks(1)
+    wallet.api.vote(voter, "gate4", "p-rep", 100)        # a changed vote: the 30% is undone first
+    init_node.wait_number_of_blocks(1)
+    wallet.api.vote("rlo", "gate4", "p-rep", -100)       # rlo is below carol: not counted
+    init_node.wait_number_of_blocks(1)
+    wallet.api.vote("rhi", "gate4", "p-rep", -50)        # rhi is above carol: counted
+    init_node.wait_number_of_blocks(3)                   # every vote is in a block by now
+    h8_votes = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(h8_votes)
+    seen: list[int] = []
+    for block in range(h8 + 1, h8_votes + 1):
+        drive_to_head(haf_node, block)
+        lite_now, l1_now = lite_rep(session, "carol"), l1_rep(session, "gate4")
+        assert lite_now == l1_now, (block, lite_now, l1_now)
+        if lite_now is not None and (not seen or seen[-1] != lite_now[0]):
+            seen.append(lite_now[0])
+    standing = {n: l1_rep(session, n) for n in ("rlo", "rhi", "gate4")}
+    assert counted_votes(session, "gate4", "p-rep") == 3, (seen, standing)
+    # three changes: the upvote, its change to 100%, rhi's downvote (rlo's changed nothing)
+    assert len(seen) == 3 and 0 < seen[0] < seen[1] and seen[2] < seen[1], (seen, standing)
+    scaling = session.execute(text("SELECT reptracker_backend.reputation_scaling_bits()")).scalar()
+    first_vote = session.execute(text(
+        "SELECT (o.body::jsonb->'value'->>'rshares')::BIGINT FROM hive.operations_view o"
+        " JOIN hafd.operation_types t ON t.id = o.op_type_id"
+        " WHERE t.name = 'hive::protocol::effective_comment_vote_operation'"
+        "   AND o.body::jsonb->'value'->>'author' = 'gate4' AND o.block_num > :b ORDER BY o.id LIMIT 1"),
+        {"b": h8}).scalar()
+    assert seen[0] == first_vote >> scaling, (seen, first_vote, scaling)
+    # lite_posts writes nothing to reputation_tracker: carol has no L1 row
+    assert l1_rep(session, "carol") is None
+
+    # a gate delete undoes the post's counted votes (a deleted post takes no more votes)
+    wallet.api.vote(voter, "gate1", "p-rep-late", 100)   # changed, attested now: counted (from 0)
+    drive()
+    dave_base = lite_rep_value(session, "dave")
+    assert dave_base > 0
+    wallet.api.vote("rhi", "gate1", "p-rep-del", -100)
+    drive()
+    assert lite_rep_value(session, "dave") < dave_base and counted_votes(session, "gate1", "p-rep-del") == 1
+    delete_comment("gate1", "p-rep-del")
+    drive()
+    assert lite_rep_value(session, "dave") == dave_base and counted_votes(session, "gate1", "p-rep-del") == 0
+    with pytest.raises(Exception):
+        wallet.api.vote(voter, "gate1", "p-rep-del", 100)
+
+    # a retract_post undoes them too, and a vote after it counts nothing
+    wallet.api.vote(voter, "gate1", "p-rep-ret", 100)
+    drive()
+    assert lite_rep_value(session, "dave") > dave_base and counted_votes(session, "gate1", "p-rep-ret") == 1
+    exp = future_iso(init_node)
+    retract("dave", "gate1", "p-rep-ret", dave_post.public_key)
+    drive()
+    assert lite_rep_value(session, "dave") == dave_base and counted_votes(session, "gate1", "p-rep-ret") == 0
+    wallet.api.vote("rhi", "gate1", "p-rep-ret", -100)
+    drive()
+    assert lite_rep_value(session, "dave") == dave_base and counted_votes(session, "gate1", "p-rep-ret") == 0
+
+    # the whole chain re-indexed as ONE range gives the tables block-by-block processing built
+    # (in a rolled-back transaction: the ledger is left as it is)
+    lp_block = session.execute(text("SELECT hive.app_get_current_block_num(:c)"), {"c": LP_SCHEMA}).scalar()
+    rerun = subprocess.run(
+        ["psql", url, "-v", "ON_ERROR_STOP=on", "-qtA", "-f", "-"], input=f"""
+         BEGIN;
+         CREATE TEMP VIEW reps_now AS SELECT name, reputation, is_implicit FROM lite_posts.lite_reputations;
+         CREATE TEMP VIEW votes_now AS SELECT l1_author, permlink, voter_id, rshares FROM lite_posts.lite_active_votes;
+         CREATE TEMP TABLE reps AS TABLE reps_now;     -- (HAF's hive_rowid column left out)
+         CREATE TEMP TABLE votes AS TABLE votes_now;
+         DELETE FROM lite_posts.lite_reputations;
+         DELETE FROM lite_posts.lite_active_votes;
+         SELECT lite_posts.index_reputation(1, {lp_block});
+         SELECT (SELECT count(*) FROM reps), (SELECT count(*) FROM votes),
+                (SELECT count(*) FROM ((TABLE reps EXCEPT TABLE reps_now) UNION ALL (TABLE reps_now EXCEPT TABLE reps)) d),
+                (SELECT count(*) FROM ((TABLE votes EXCEPT TABLE votes_now) UNION ALL (TABLE votes_now EXCEPT TABLE votes)) d);
+         SELECT jsonb_build_object('block_by_block', (SELECT jsonb_agg(r) FROM reps r),
+                                   'one_range', (SELECT jsonb_agg(r) FROM reps_now r),
+                                   'votes_block_by_block', (SELECT jsonb_agg(v) FROM votes v),
+                                   'votes_one_range', (SELECT jsonb_agg(v) FROM votes_now v));
+         ROLLBACK;""",
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    counts = next(line for line in rerun if re.fullmatch(r"\d+\|\d+\|\d+\|\d+", line))
+    n_reps, n_votes, rep_diff, vote_diff = (int(x) for x in counts.split("|"))
+    assert n_reps >= 3 and n_votes >= 3, rerun   # alice, carol, dave; carol's three, dave's one
+    assert rep_diff == vote_diff == 0, rerun
+
+    # ===================================================================== #
+    # Phase 9: serving the lite reputation (stubbed hivemind). carol's is the real one above;
+    # dave is set below hivemind's gray line directly (no testnet stake gets a lite account
+    # there in a few votes); bob has no reputation row and renders as before.
+    # ===================================================================== #
+    def rep_log10(raw: int) -> float:
+        return float(session.execute(text("SELECT hivemind_postgrest_utilities.rep_log10(:r)"), {"r": raw}).scalar())
+
+    gray = -500_000_000_000
+    session.execute(text("UPDATE lite_posts.lite_reputations SET reputation = :r WHERE name = 'dave'"), {"r": gray})
+    session.commit()
+    assert session.execute(text("SELECT reputation, is_grayed FROM lite_posts.lite_profiles WHERE name = 'dave'")).one() == \
+        (gray, True)
+    assert lite_rep(session, "bob") is None
+
+    def native_by(post: dict[str, Any], name: str) -> dict[str, Any]:   # hivemind's verdicts for the lite author's reputation
+        row = lite_rep(session, name)
+        rep = 25 if row is None else rep_log10(row[0])
+        out = {**post, "author": f"did:lite:{name}", "author_reputation": rep, "stats": {**post["stats"], "gray": False}}
+        if row is not None and row[0] <= -464800000000:
+            out = {**out, "blacklists": ["reputation-0"], "stats": {**out["stats"], "gray": True, "muted_reasons": [3]}}
+        return out
+
+    def compat_by(post: dict[str, Any], name: str) -> dict[str, Any]:
+        return {**post, "body": header(name, post["author"], post["url"]) + post["body"]}
+
+    s_rep = created_post("gate4", "p-rep", ["test"])
+    s_late = created_post("gate1", "p-rep-late", ["test"], comm)
+    s_bob = created_post("gate1", "p-bob", ["test"])
+    set_stub_posts(session, [(f"{p['author']}/{p['permlink']}", True, p) for p in (s_rep, s_late, s_bob)])
+    carol_rep = rep_log10(lite_rep_value(session, "carol"))
+    assert intercept(session, "lite", "get_post", {"author": "gate4", "permlink": "p-rep"}) == \
+        {**s_rep, "author": "did:lite:carol", "author_reputation": carol_rep, "stats": {"gray": False, "hide": False}}
+    assert intercept(session, "lite", "get_discussion", {"author": "did:lite:carol", "permlink": "p-rep"}) == \
+        {"did:lite:carol/p-rep": native_by(s_rep, "carol")}
+    assert intercept(session, "lite", "get_post", {"author": "gate1", "permlink": "p-rep-late"}) == \
+        {**s_late, "author": "did:lite:dave", "author_reputation": rep_log10(gray), "blacklists": ["reputation-0"],
+         "stats": {"gray": True, "hide": False, "muted_reasons": [3]}}
+    assert rep_log10(gray) < 1
+    # no reputation row: exactly as before (25, no verdicts); compat mode: only the header
+    assert intercept(session, "lite", "get_post", {"author": "gate1", "permlink": "p-bob"}) == \
+        {**s_bob, "author": "did:lite:bob", "author_reputation": 25, "stats": {"gray": False, "hide": False}}
+    assert intercept(session, "bridge", "get_post", {"author": "gate1", "permlink": "p-rep-late"}) == \
+        compat_by(s_late, "dave")
+    def profile_reputation(did: str) -> Any:
+        profile = intercept(session, "lite", "get_profile", {"account": did})
+        assert isinstance(profile, dict), profile
+        return profile["reputation"]
+
+    assert profile_reputation("did:lite:carol") == carol_rep
+    assert profile_reputation("did:lite:dave") == rep_log10(gray)
+    assert profile_reputation("did:lite:bob") == 25
+
+    # created: dave's post leaves it in every scope although gate1 is not grayed, gate1's other
+    # lite posts (alice's) stay; a short page is refilled from hivemind
+    a_double = created_post("gate1", "p-double", ["test"], comm)
+    a_happy = created_post("gate1", "p-happy", ["test"])
+    r_new, r_mid, r_old = (created_post("realuser", pl, ["test"]) for pl in ("c-new", "c-mid", "c-old"))
+    listing = (r_new, a_double, s_late, r_mid, a_happy, r_old)
+    set_stub_posts(session, [(f"{p['author']}/{p['permlink']}", True, p) for p in listing])
+    assert stock(session, "bridge_api_get_ranked_posts", created) == list(listing)
+    kept_compat = [r_new, compat_by(a_double, "alice"), r_mid, compat_by(a_happy, "alice"), r_old]
+    kept_native = [r_new, native_by(a_double, "alice"), r_mid, native_by(a_happy, "alice"), r_old]
+    for scope in ({}, {"tag": "test"}):
+        assert intercept(session, "bridge", "get_ranked_posts", {**created, **scope}) == kept_compat, scope
+        assert intercept(session, "lite", "get_ranked_posts", {**created, **scope}) == kept_native, scope
+    assert stock(session, "bridge_api_get_ranked_posts", {**created, "tag": comm}) == [a_double, s_late]
+    assert intercept(session, "bridge", "get_ranked_posts", {**created, "tag": comm}) == [compat_by(a_double, "alice")]
+    assert intercept(session, "lite", "get_ranked_posts", {**created, "tag": comm}) == [native_by(a_double, "alice")]
+    assert intercept(session, "lite", "get_ranked_posts", {**created, "limit": 3}) == kept_native[:3]
+    assert intercept(session, "bridge", "get_ranked_posts_v2", {**created, "limit": 3}) == \
+        [vote_free(p) for p in kept_compat[:3]]
+    # a lite author's own listing is not filtered
+    assert intercept(session, "lite", "get_account_posts", {"sort": "posts", "account": "did:lite:dave"}) == \
+        [native_by(s_late, "dave")]
+
+    # a grayed gate: the put-back returns its current attested posts of non-grayed lite authors
+    # only; muted_reasons_filter's reputation bit is judged against the lite author
+    session.execute(text("INSERT INTO hivemind_endpoints.stub_grayed VALUES ('gate1')"))
+    session.commit()
+    assert stock(session, "bridge_api_get_ranked_posts", created) == [r_new, r_mid, r_old]
+    filters: list[dict[str, Any]] = [created, {**created, "muted_reasons_filter": [3]}]
+    for params in filters:
+        assert stock(session, "bridge_api_get_ranked_posts", params) == [r_new, r_mid, r_old]
+        assert intercept(session, "bridge", "get_ranked_posts", params) == kept_compat, params
+        assert intercept(session, "lite", "get_ranked_posts", params) == kept_native, params
+    assert intercept(session, "lite", "get_ranked_posts", {**created, "tag": "test"}) == kept_native
+    session.execute(text("DELETE FROM hivemind_endpoints.stub_grayed"))
+    session.commit()

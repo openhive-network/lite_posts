@@ -3,7 +3,7 @@
   "info": {
     "title": "Lite API",
     "version": "1.0.0",
-    "description": "The `lite.*` JSON-RPC family: posts that gates (L1 accounts) broadcast on behalf of lite accounts, attributed to the lite account (`did:lite:<name>`), and the lite accounts' social graph. Served by hivemind's PostgREST through `lite_posts.intercept` (hive/lite_posts) and, when installed, the `lite_social` extension (hive/lite_social).\n\nEach path `/lite/<method>` is the JSON-RPC method `lite.<method>`: the request body is the call's `params` object and the response is its `result`; errors are hivemind's JSON-RPC error objects. `lite.get_info` lists the methods a node serves.\n\nEvery method renders in **native** mode: Native mode (`lite.*`): an attested post's `author` is `did:lite:<name>` instead of the gate (the L1 account that broadcast it), its `author_reputation` is `25`, and the gate's reputation verdicts are dropped (`MUTED_REPUTATION` (3) leaves `stats.muted_reasons`, `reputation-0` / `reputation-1` leave `blacklists`, `stats.gray` stays `true` only while another mute reason remains). Only a current attestation counts: a post the gate edited after the lite account attested it is hivemind's output unchanged. The same methods under `bridge.*` / `condenser_api.*` (compat mode) are hivemind's API."
+    "description": "The `lite.*` JSON-RPC family: posts that gates (L1 accounts) broadcast on behalf of lite accounts, attributed to the lite account (`did:lite:<name>`), and the lite accounts' social graph. Served by hivemind's PostgREST through `lite_posts.intercept` (hive/lite_posts) and, when installed, the `lite_social` extension (hive/lite_social).\n\nEach path `/lite/<method>` is the JSON-RPC method `lite.<method>`: the request body is the call's `params` object and the response is its `result`; errors are hivemind's JSON-RPC error objects. `lite.get_info` lists the methods a node serves.\n\nEvery method renders in **native** mode: Native mode (`lite.*`): an attested post's `author` is `did:lite:<name>` instead of the gate (the L1 account that broadcast it), its `author_reputation` is the lite author's (hivemind's `rep_log10` of the reputation lite_posts derives from the L1 votes on the posts it attested; `25` while it has none), and the gate's reputation verdicts are replaced by the lite author's, by hivemind's rules (`reputation-0` / `reputation-1` in `blacklists` for a reputation below / equal to 1, `MUTED_REPUTATION` (3) in `stats.muted_reasons` and `stats.gray` `true` for a grayed lite author; `stats.gray` also while another mute reason remains). Only a current attestation counts: a post the gate edited after the lite account attested it is hivemind's output unchanged. The same methods under `bridge.*` / `condenser_api.*` (compat mode) are hivemind's API."
   },
   "servers": [
     {
@@ -99,7 +99,7 @@
           "lite_posts"
         ],
         "summary": "Ranked posts, rendered in native mode.",
-        "description": "`bridge.get_ranked_posts`'s parameters and result. `sort=created` puts back the current attested posts of grayed gates, which hivemind's `created` selection drops (global and tag scope). `start_author` may be `did:lite:<name>`. With lite_social installed, `tag=my` with a `did:lite:` observer selects over the DID's community subscriptions (sorts `created`, `trending`, `hot`, `payout`).",
+        "description": "`bridge.get_ranked_posts`'s parameters and result. `sort=created` drops the posts of grayed lite authors (every scope) and puts back the other current attested posts of grayed gates, which hivemind's `created` selection drops (global and tag scope). `start_author` may be `did:lite:<name>`. With lite_social installed, `tag=my` with a `did:lite:` observer selects over the DID's community subscriptions (sorts `created`, `trending`, `hot`, `payout`).",
         "operationId": "get_ranked_posts",
         "requestBody": {
           "required": true,
@@ -776,7 +776,7 @@
       },
       "Post": {
         "type": "object",
-        "description": "hivemind's `bridge` post object, rendered in native mode. Native mode (`lite.*`): an attested post's `author` is `did:lite:<name>` instead of the gate (the L1 account that broadcast it), its `author_reputation` is `25`, and the gate's reputation verdicts are dropped (`MUTED_REPUTATION` (3) leaves `stats.muted_reasons`, `reputation-0` / `reputation-1` leave `blacklists`, `stats.gray` stays `true` only while another mute reason remains). Only a current attestation counts: a post the gate edited after the lite account attested it is hivemind's output unchanged.",
+        "description": "hivemind's `bridge` post object, rendered in native mode. Native mode (`lite.*`): an attested post's `author` is `did:lite:<name>` instead of the gate (the L1 account that broadcast it), its `author_reputation` is the lite author's (hivemind's `rep_log10` of the reputation lite_posts derives from the L1 votes on the posts it attested; `25` while it has none), and the gate's reputation verdicts are replaced by the lite author's, by hivemind's rules (`reputation-0` / `reputation-1` in `blacklists` for a reputation below / equal to 1, `MUTED_REPUTATION` (3) in `stats.muted_reasons` and `stats.gray` `true` for a grayed lite author; `stats.gray` also while another mute reason remains). Only a current attestation counts: a post the gate edited after the lite account attested it is hivemind's output unchanged.",
         "properties": {
           "post_id": {
             "type": "integer",
@@ -857,7 +857,7 @@
           },
           "author_reputation": {
             "type": "number",
-            "description": "`25` for a lite author: no L1 reputation backs it."
+            "description": "The lite author's reputation (`rep_log10` of its raw lite reputation); `25` while it has none."
           },
           "stats": {
             "type": "object",
@@ -1063,7 +1063,7 @@
           },
           "author_reputation": {
             "type": "number",
-            "description": "`25` for a lite author: no L1 reputation backs it."
+            "description": "The lite author's reputation (`rep_log10` of its raw lite reputation); `25` while it has none."
           },
           "stats": {
             "type": "object",
@@ -1227,7 +1227,7 @@
           },
           "reputation": {
             "type": "number",
-            "description": "`25` for a lite account."
+            "description": "`rep_log10` of the lite account's raw lite reputation; `25` while it has none."
           },
           "blacklists": {
             "type": "array",
