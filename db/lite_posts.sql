@@ -899,11 +899,12 @@ BEGIN
 END
 $$;
 
--- reputation_tracker is depended on under the name of the application that owns its context
--- (it registers as `reputation_tracker`; installs that predate that keep the schema name).
+-- Dependencies are named by context: l2.register_app resolves each to the registered
+-- application that holds it (l2_framework#13), so reputation_tracker is depended on under
+-- whatever name it registered (`reputation_tracker`; installs that predate that keep the
+-- schema name). The precondition block above has checked that such an application exists.
 SELECT l2.register_app('lite_posts'::hive.context_name,
                        ARRAY['l2', 'lite_account',
-                             (SELECT a.name FROM hafd.applications a
-                              WHERE a.contexts @> ARRAY[(SELECT value FROM app_config WHERE key = 'reptracker_schema')])
+                             (SELECT value FROM app_config WHERE key = 'reptracker_schema')
                        ]::hive.context_name[],
                        'lite_posts.process_blocks');
