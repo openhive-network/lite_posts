@@ -50,7 +50,7 @@ check_stages() {  # what
 install_reptracker() {
     local stage
     stage="$(mktemp -d)" || return 1
-    cp -r /reputation_tracker/. "$stage/" || return 1
+    cp -R /reputation_tracker/. "$stage/" || return 1
     [ -f "$stage/scripts/set_version_in_sql.pgsql" ] ||
         echo "TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('aidev');" \
             > "$stage/scripts/set_version_in_sql.pgsql"
