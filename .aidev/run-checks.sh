@@ -13,7 +13,9 @@
 #   - install  the l2_framework and lite_account baked into the image, scripts/install_app.sh
 #              (refused: no reputation_tracker yet), the image's reputation_tracker, then
 #              scripts/install_app.sh, into the image's HAF database; then the app once
-#              more: the second run must find the context and skip, not fail
+#              more: the second run must find the context and skip, not fail; then
+#              scripts/process_blocks.sh, which must stop within seconds on SIGTERM (exit 0,
+#              session gone) and exit non-zero with the database unreachable
 #   - e2e      tests/integration/test_lite_posts.py under HAF's test-tools harness, as
 #              CI's test_e2e runs it (scripts/run_e2e_test.sh), with the image's checkouts
 #              as L2_FRAMEWORK_DIR, LITE_ACCOUNT_DIR and REPUTATION_TRACKER_DIR=/reputation_tracker:
