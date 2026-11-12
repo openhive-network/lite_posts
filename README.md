@@ -82,15 +82,67 @@ The ledger is public: the gateway service reads the tables, or
 `lite_posts.rewards_total(_gateway, _attester) RETURNS NUMERIC` (0 when none), and
 `lite.get_profile` of a lite account carries the totals as `stats.rewards`.
 
+### Lite reputation ledger
+
+A lite account cannot vote and nothing pays it, but the L1 votes on the posts it attested
+land on chain like any other (reputation_tracker credits them to the gate, the post's L1
+author). `lite_posts` credits them to the lite author as well, with reputation_tracker's own
+formula, so a lite reputation means what an L1 one means and a downvote can hit one lite
+account rather than the whole gate. Per block range, after the range's L2 ops, it reads the
+three operations reputation_tracker reads on `bridge_posts` rows, in chain order:
+
+- `effective_comment_vote_operation` — counts toward the attester only while the post is
+  **claimed as of the vote's block**: attested in that block or earlier and not retracted by
+  then. Whether the attestation is still current does not matter (the author claimed the
+  post; against a gate that altered it the remedy is `retract_post`). A vote on a marked
+  comment that was never attested, or cast before the attestation, is the gate's alone. This
+  is stricter than the rewards ledger, which credits the marker's attester regardless: the
+  attestation is what stops a gate from pinning downvotes on a lite account that never
+  signed anything. A counted vote undoes the voter's previous counted vote on the post and
+  applies the new one, through `reptracker_backend.calculate_account_reputations` ported to
+  the pair (lite author, L1 voter): the author's state is `lite_reputations`, the voter's
+  `reputation` / `is_implicit` is `reptracker_app.account_reputations` by its
+  `hive.accounts_view` id, the scaling `reptracker_backend.reputation_scaling_bits()`.
+- `delete_comment_operation` by the gate, and the attester's first `retract_post` — the
+  post's counted votes are undone (`rshares` 0) and forgotten.
+- `comment_payout_update_operation` — the post's counted votes are forgotten (final).
+
+Tables, registered with the HAF context (a fork rewinds them):
+
+- `lite_reputations(name, reputation, is_implicit)` — the raw reputation per lite account,
+  as `reptracker_app.account_reputations` per L1 account.
+- `lite_active_votes(l1_author, permlink, voter_id, rshares)` — the counted vote per voter and
+  post.
+- `reputation_claims(l1_author, permlink, attested_block, retracted_block)` — the first
+  attestation and first retraction of each post (`bridge_posts` keeps the latest), so each
+  vote is judged as of its own block and a range gives what block-by-block processing gives.
+
+The voter's standing is reputation_tracker's committed state when lite_posts processes the
+range: exact in live sync, where both apps are within a few blocks; during a catch-up
+reputation_tracker may be ahead (it keeps no history), and a voter's later reputation then
+decides whether its downvote counts. Only downvotes and negative-reputation voters are
+affected.
+
+An existing deployment gets the tables on its next install and counts the votes from the
+block it resumes at; votes cast before the upgrade are not counted (to count them, reinstall
+from the deployment's start block). How the reputation is served: native mode and `created`
+under [Hivemind serving seam](#hivemind-serving-seam), `reputation` in
+[`lite.get_profile`](#lite-account-reads).
+
 ## Dependencies
 
 - A running **HAF** built with the l2_framework crypto C functions.
 - The **l2_framework** app installed (schema/context `l2`).
 - The **lite_account** app installed (schema/context `lite_account`).
+- **reputation_tracker** installed (schema/context `reptracker_app` by default, the name
+  hivemind's `docker_entrypoint.sh` uses; `--reptracker-schema=NAME` names another). The
+  install is refused, naming the schema, while its context does not exist, as hivemind's
+  `install_preconditions.sql` refuses: install reputation_tracker first, then lite_posts.
 
-`lite_posts`' loop is gated on `{l2, lite_account}`, so when it processes block N the
-framework's L1 authority state and the lite-account registrations for N are already
-committed and visible.
+`lite_posts`' loop is gated on `{l2, lite_account, reputation_tracker}` (registered with
+HAF's application registry under the name of the application owning the reputation_tracker
+context), so when it processes block N the framework's L1 authority state, the lite-account
+registrations and the voters' reputation for N are already committed and visible.
 
 ## Install
 
@@ -100,7 +152,8 @@ committed and visible.
 # also: --app-id=NAME (custom_json id, e.g. lite_posts_test for a test namespace) and
 #       --start-block=NUMBER|head (first block to scan; only for a fresh deployment or a new
 #       namespace -- earlier blocks, and the gate comments in them, are never indexed) and
-#       --render-base=URL (the attribution header's "view properly" base, see below)
+#       --render-base=URL (the attribution header's "view properly" base, see below) and
+#       --reptracker-schema=NAME (reputation_tracker's schema/context; default reptracker_app)
 ```
 
 Then run the loop (the usual HAF app pattern):
@@ -112,7 +165,7 @@ CALL lite_posts.main('lite_posts');
 The context syncs in stages, as `l2` does: 10k-block ranges (`MASSIVE_PROCESSING`) while 101+
 blocks behind head, then block by block (`live`). It also opts into HAF early block
 processing (when the HAF has `hive.app_context_set_early_block_processing`), so it can
-process blocks while hived still replays. It still never runs ahead of `l2` and `lite_account`.
+process blocks while hived still replays. It still never runs ahead of its dependencies.
 HAF has no API to change a context's stages. A context created before the app declared them
 (`hafd.contexts.stages` NULL, so HAF delivered one block per iteration) gets them from the
 next `install_app.sh` run. That run sets them directly in `hafd.contexts`, and the loop
@@ -156,27 +209,42 @@ installs this, stock `bridge.*` / `condenser_api.*` calls are therefore rendered
   Nothing else changes.
 - **native** — `author` → `did:lite:<name>`; `parent_author` → the DID when the parent is
   itself an attested post in the same result (the only place it can be known);
-  `author_reputation` → `25` (no L1 reputation backs a lite author), and the gate's
-  reputation verdicts are re-derived from it, i.e. dropped: `MUTED_REPUTATION` (`3`) leaves
-  `stats.muted_reasons` (the key goes when nothing else is left), `reputation-0` /
-  `reputation-1` leave `blacklists`, and `stats.gray` is `true` only while another mute
-  reason remains (community moderation / type / parent, the community role mute);
+  `author_reputation` → the lite author's: `hivemind_postgrest_utilities.rep_log10` of its
+  raw reputation in the [lite reputation ledger](#lite-reputation-ledger) (`25` while it has
+  none, so an unvoted lite author renders as before), and the gate's reputation verdicts
+  are replaced by the lite author's, by hivemind's rules (`create_bridge_post_object.sql`):
+  `reputation-0` / `reputation-1` in `blacklists` when the displayed reputation is below /
+  equal to 1, `MUTED_REPUTATION` (`3`) in `stats.muted_reasons` when the lite author is
+  grayed (raw reputation at or below hivemind's gray line, `-464800000000`; the key goes when
+  nothing is left), and `stats.gray` is `true` while the lite author is grayed or another
+  mute reason remains (community moderation / type / parent, the community role mute);
   `stats.hide` stays as hivemind computed it; `get_discussion` result keys and `replies`
   entries → `did:lite:<name>/<permlink>`.
 
-**`created` and grayed gates (both modes).** hivemind's `created` selection drops every
+**`created` and lite reputation (both modes).** hivemind's `created` selection drops every
 post of a grayed author unconditionally (global and tag scope; its community scope does
-not), so a shared gate whose reputation falls would take every lite post it relayed out of
-`created`. For `get_ranked_posts` with `sort=created` the seam puts back the **current
-attested posts of grayed gates** (`bridge_gates` × hivemind's `hive_accounts_view.is_grayed`)
-that hivemind's phase one would otherwise have selected: live root posts after the
-`start_author`/`start_permlink` cursor, in the community (unpinned) or tag, not by an
-account the observer muted, passing `muted_reasons_filter` (but for the reputation bit).
-Each is rendered by hivemind's `bridge_api_get_post` (`truncate_body` applied the same
-way), merged in hivemind's order (pinned first, then post id descending), and the page is
-trimmed to `limit`; then rendered in the request's mode like any attested post. With no
-grayed gate this costs one lookup and the result is hivemind's JSONB, unchanged. `tag=my`
-(the observer's communities) is not covered. The gate's own unattested posts stay out.
+not), its one automatic defence against farms. For `get_ranked_posts` with `sort=created`
+the seam judges a lite post by its lite author instead:
+
+- The current attested posts of a **grayed lite author** are dropped, in global, tag and
+  community scope, even when the gate is not grayed — the mirror of hivemind dropping a
+  grayed L1 author's posts. The page is refilled from hivemind past the last post it
+  returned, so `limit` still holds while there are posts.
+- A shared gate whose reputation falls would take every lite post it relayed out of
+  `created`, so the seam puts back the **current attested posts of grayed gates**
+  (`bridge_gates` × hivemind's `hive_accounts_view.is_grayed`) **whose lite author is not
+  grayed**, that hivemind's phase one would otherwise have selected: live root posts after
+  the `start_author`/`start_permlink` cursor, in the community (unpinned) or tag, not by an
+  account the observer muted, passing `muted_reasons_filter`, whose reputation bit (`8`,
+  reason `3`) is judged against the lite author. Each is rendered by hivemind's
+  `bridge_api_get_post` (`truncate_body` applied the same way), merged in hivemind's order
+  (pinned first, then post id descending), and the page is trimmed to `limit`; then rendered
+  in the request's mode like any attested post. The gate's own unattested posts stay out.
+
+With no grayed gate and no grayed lite author this costs two index lookups and the result
+is hivemind's JSONB, unchanged. `tag=my` (the observer's communities) gets the drop, not the
+put-back. `lite.get_account_posts` of a lite author is not filtered: a profile keeps listing
+its own posts, as hivemind's does for a grayed L1 account.
 
 Only a **current** attestation counts: a post the gate edited after the lite account
 attested is rendered as stock hivemind output in both modes. Each response costs one
@@ -253,7 +321,7 @@ the `lite_profiles` view:
 
 ```json
 {"id": -123456, "name": "did:lite:<name>", "created": "<registration block time>",
- "active": "<block time of the latest current attestation>", "post_count": 5, "reputation": 25,
+ "active": "<block time of the latest current attestation>", "post_count": 5, "reputation": 31.45,
  "blacklists": [], "stats": {"rank": 0, "following": 0, "followers": 0, "rewards": {"<gate>": 1.234}},
  "metadata": {"profile": {"name": "<name>", "about": "Lite account (via <gate>, <gate>)"}}}
 ```
@@ -262,7 +330,9 @@ the `lite_profiles` view:
 back to it while there is no current attestation; `post_count` counts the current attested
 posts (roots and replies) the gate has not deleted, and `about` names their gates (empty
 when there are none). `stats.rewards` is the [rewards ledger](#rewards-ledger)'s total per
-gateway, in HBD (`{}` before the first payout). `id` is app-local: `-1` minus the first 28 bits of `md5(name)` —
+gateway, in HBD (`{}` before the first payout). `reputation` is `rep_log10` of the lite
+author's raw reputation in the [lite reputation ledger](#lite-reputation-ledger) (`25` while
+it has none). `id` is app-local: `-1` minus the first 28 bits of `md5(name)` —
 stable and negative, so never a hivemind account id (two lite accounts may, rarely, share
 one). An unregistered name, or any other DID, gets hivemind's
 `[{"<account>": "account does not exist"}]`. For an L1 account it is hivemind's
@@ -323,8 +393,9 @@ first, or every intercepted call fails.
 ### Switches and grants
 
 - `install_app.sh --hivemind-role=NAME` grants `NAME` (hivemind's PostgREST role) `USAGE`
-  on schema `lite_posts`, `SELECT` on `attested_posts`, `bridge_gates`, `app_config` and
-  `lite_profiles` (a view, so the role needs nothing on `lite_account` or HAF), `EXECUTE` on the
+  on schema `lite_posts`, `SELECT` on `attested_posts`, `bridge_gates`, `app_config`,
+  `lite_reputations` and `lite_profiles` (a view, so the role needs nothing on `lite_account`
+  or HAF), `EXECUTE` on the
   intercept and its wrappers, and turns the seam on:
   `ALTER DATABASE <db> SET hivemind.lite_intercept = 'on'`. A role that does not exist (a
   HAF without hivemind) is skipped with a warning, and the seam stays off.
@@ -353,11 +424,21 @@ stable contract; so are what the `created` put-back and the lite account reads u
 `parse_integer_argument_from_json` and `hivemind_app.hive_accounts_view` / `live_posts_view`
 / `live_posts_comments_view` (`id`, `author_id`, `permlink_id`, `parent_id`, `depth`) /
 `hive_permlink_data` / `hive_post_tags` / `hive_communities` / `muted_accounts_by_id_view` /
-`hive_roles`. They were checked
+`hive_roles`, and what lite reputation is rendered with: `rep_log10` and the gray line
+(`-464800000000`, `hive_accounts_view.sql`) and the verdict rules of
+`create_bridge_post_object.sql`. They were checked
 against hivemind `7e9a4bb72d4d8da1018125e60411887c69a3764f` (develop, 2026-10-18), and the
 `_votes_mode` / `top_votes` contract against `7061b7db1e294d1f74c45b7ae10a65cc9ca7eacb`
 (develop, 2026-11-06; the `_v2` forms need a hivemind that has its own `bridge.*_v2`
 methods, on an older one they fail with its unexpected-keyword or argument error), by reading the source; the CI test runs against a stub of them. Re-check them on every hivemind bump.
+
+**reputation_tracker version.** The lite reputation ledger calls
+`reptracker_backend.reputation_scaling_bits()`, reads `reptracker_app.account_reputations`
+(`account_id`, `reputation`, `is_implicit`) and ports `reptracker_backend.calculate_account_reputations`;
+it depends on the application owning the `reptracker_app` context in `hafd.applications`
+(`reputation_tracker`). These are reputation_tracker internals, checked against
+`1ec5907eab1c31963c2312ffc2dca2acb0c799e4` (develop) by reading the source; the e2e test
+runs against that checkout. Re-check them, and the port, on every reputation_tracker bump.
 
 Design: `docs/investigations/2026-06-25-lite-accounts-hivemind-integration.md`,
 `2026-06-29-lite-account-posts-app-m2-spec.md` and
@@ -407,14 +488,26 @@ grayed gate's attested posts in `created` (scopes, limit, cursor, the reputation
 lite author's `posts` / `comments` / `replies` (paged by DID cursor) and the refusals,
 `lite.get_profile` for a lite author, a gate and a plain account, `lite.get_info`, `install_app.sh --hivemind-role` (grants + GUC, from a fresh connection), and a registered extension (new and pre-empted `lite.*` methods, the `get_info` merge, surviving a reinstall, unregistering, a refused registration).
 
+The lite reputation ledger is checked against a real reputation_tracker, installed (from a
+staged copy of `REPUTATION_TRACKER_DIR`) before lite_posts and driven with the other loops:
+a fresh gate's only post, attested by a lite account, is voted block by block (an upvote, a
+changed vote, a downvote from a voter below the author and one from a voter above it) and
+the lite author's raw reputation equals the gate's in `reptracker_app.account_reputations`
+after every block; a never-attested post and a vote before the attestation count nothing; a
+gate delete and a `retract_post` undo the post's votes; the whole chain re-indexed as one
+range gives the block-by-block tables; and the native rendering, `lite.get_profile` and
+`created` (a grayed lite author dropped, the grayed gate's put-back limited to non-grayed
+lite authors) follow the ledger.
+
 It needs a testnet HAF image carrying the l2 crypto C functions and checkouts of
-`l2_framework` + `lite_account`:
+`l2_framework`, `lite_account` and `reputation_tracker`:
 
 ```bash
 HAF_TESTNET_IMAGE=<testnet-haf-with-l2-crypto> \
 HAF_SRC_DIR=/path/to/haf \
 L2_FRAMEWORK_DIR=/path/to/l2_framework \
 LITE_ACCOUNT_DIR=/path/to/lite_account \
+REPUTATION_TRACKER_DIR=/path/to/reputation_tracker \
   ./scripts/run_e2e_test.sh
 ```
 
@@ -432,6 +525,10 @@ LITE_ACCOUNT_DIR=/path/to/lite_account \
   [rewards ledger](#rewards-ledger). Created outside the install block, so installing over an
   existing deployment adds them (an existing table is left as it is: changing one needs an
   in-place `ALTER`).
+- `lite_reputations(name, reputation, is_implicit)`, `lite_active_votes(l1_author, permlink,
+  voter_id, rshares)` and `reputation_claims(l1_author, permlink, attested_block,
+  retracted_block)` — the [lite reputation ledger](#lite-reputation-ledger), created outside
+  the install block as the rewards ledger's.
 - `attested_posts` (view) — the stable read surface for hivemind: one row per attested post
   with `is_current`, `retracted_block` and `deleted_block`.
 

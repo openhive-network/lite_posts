@@ -10,9 +10,11 @@
 --
 -- This is a CONSUMER of the l2_framework (its own schema/context/loop) AND a consumer of
 -- the lite_account app (it resolves attest_post authority against lite-account authority
--- via l2.resolve_authority). It depends on BOTH: its loop is gated so it never advances
--- past `l2` or `lite_account`, guaranteeing that when it processes block N the framework's
--- L1 authority state and the lite-account registrations for N are already committed.
+-- via l2.resolve_authority) AND of reputation_tracker (the L1 voters' reputation, for the
+-- lite reputation ledger). It depends on all three: its loop is gated so it never advances
+-- past `l2`, `lite_account` or reputation_tracker, guaranteeing that when it processes block
+-- N the framework's L1 authority state, the lite-account registrations and the voters'
+-- reputation for N are already committed.
 --
 -- It is intended as the reference "how to write a lite-account-aware app": custom ops +
 -- consuming another app's authority + building an index from L1 base data + exposing a
@@ -62,6 +64,23 @@
 -- ---------------------------------------------------------------------------
 -- Context + tables
 -- ---------------------------------------------------------------------------
+
+-- reputation_tracker (context custom.reptracker_schema, default reptracker_app, the name
+-- hivemind uses) is installed first: the lite reputation ledger reads its voters' reputation
+-- and lite_posts is registered as depending on it. Checked before anything is created, so a
+-- refused install leaves no context behind.
+DO $$
+DECLARE
+  __rt TEXT := COALESCE(NULLIF(current_setting('custom.reptracker_schema', true), ''), 'reptracker_app');
+BEGIN
+  IF NOT hive.app_context_exists(__rt) THEN
+    RAISE EXCEPTION 'reputation_tracker context % does not exist: install reputation_tracker (schema %) before lite_posts', __rt, __rt;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM hafd.applications a WHERE a.contexts @> ARRAY[__rt::TEXT]) THEN
+    RAISE EXCEPTION 'reputation_tracker context % is not registered with HAF''s application registry: reinstall reputation_tracker', __rt;
+  END IF;
+END
+$$;
 
 -- Synchronization stages of the context, as l2's: 10k-block ranges while 101+ blocks behind,
 -- block by block near head. Without stages HAF hands the context one block per iteration,
@@ -208,7 +227,7 @@ $$;
 -- Block processing reads hafd.operations by block range (index_bridge_comments, index_rewards
 -- and l2.process_block_range bound every scan by block number) and hafd.blocks by number, all
 -- indexes HAF keeps through a keep-monotonic massive sync, so the context can process blocks
--- while hived still replays. It still never runs ahead of l2 and lite_account. Outside the
+-- while hived still replays. It still never runs ahead of its dependencies. Outside the
 -- creation block so a reinstall opts in as well.
 DO $$
 DECLARE
@@ -277,6 +296,60 @@ END
 $$;
 CREATE INDEX IF NOT EXISTS idx_reward_totals_attester ON reward_totals (attester);
 
+-- The lite reputation ledger: the reputation each lite account earns from the L1 votes on the
+-- bridged posts it attested (index_reputation). Outside the install block, as the rewards
+-- ledger, so an existing deployment gets the tables on its next install; it then counts the
+-- votes from the block it resumes at (earlier votes are not replayed).
+DO $$
+DECLARE
+  __schema VARCHAR;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+
+  -- The raw reputation per lite account, as reptracker_app.account_reputations per L1 account:
+  -- is_implicit while no counted vote has set it.
+  CREATE TABLE IF NOT EXISTS lite_reputations (
+    name        TEXT    NOT NULL,
+    reputation  BIGINT  NOT NULL,
+    is_implicit BOOLEAN NOT NULL,
+    CONSTRAINT pk_lite_reputations PRIMARY KEY (name)
+  );
+  -- The counted vote per voter and bridged post (as reputation_tracker's active_votes), so a
+  -- changed vote is undone before the new one applies and a deleted or retracted post's
+  -- votes can be cancelled. voter_id is the voter's hive.accounts_view id.
+  CREATE TABLE IF NOT EXISTS lite_active_votes (
+    l1_author TEXT   NOT NULL,
+    permlink  TEXT   NOT NULL,
+    voter_id  INT    NOT NULL,
+    rshares   BIGINT NOT NULL,
+    CONSTRAINT pk_lite_active_votes PRIMARY KEY (l1_author, permlink, voter_id)
+  );
+  -- When the attester first attested a bridged post and first retracted it (bridge_posts keeps
+  -- the latest of each), so index_reputation can tell whether the post was claimed as of a
+  -- vote's block. Filled by l2_apply; a deployment that predates it is seeded from
+  -- bridge_posts (before registration, so the seed is no fork-reversible change).
+  IF to_regclass(format('%I.reputation_claims', __schema)) IS NULL THEN
+    CREATE TABLE reputation_claims (
+      l1_author       TEXT NOT NULL,
+      permlink        TEXT NOT NULL,
+      attested_block  INT,
+      retracted_block INT,
+      CONSTRAINT pk_reputation_claims PRIMARY KEY (l1_author, permlink)
+    );
+    INSERT INTO reputation_claims (l1_author, permlink, attested_block, retracted_block)
+    SELECT l1_author, permlink, attested_block, retracted_block
+    FROM bridge_posts
+    WHERE attested_block IS NOT NULL OR retracted_block IS NOT NULL;
+  END IF;
+  PERFORM hive.app_register_table(__schema, 'lite_reputations', __schema);
+  PERFORM hive.app_register_table(__schema, 'lite_active_votes', __schema);
+  PERFORM hive.app_register_table(__schema, 'reputation_claims', __schema);
+END
+$$;
+CREATE INDEX IF NOT EXISTS idx_lite_reputations_reputation ON lite_reputations (reputation);
+CREATE INDEX IF NOT EXISTS idx_reputation_claims_retracted ON reputation_claims (retracted_block)
+  WHERE retracted_block IS NOT NULL;
+
 -- reverse lookup for the future lite "blog"/profile (post-v1); only attested rows.
 CREATE INDEX IF NOT EXISTS idx_bridge_posts_attester ON bridge_posts (attester) WHERE attested_block IS NOT NULL;
 -- did:lite:<name>/<permlink> -> the gate's post, for DID inputs of the hivemind serving seam
@@ -288,6 +361,28 @@ CREATE INDEX IF NOT EXISTS idx_bridge_posts_attester_permlink ON bridge_posts (a
 INSERT INTO app_config (key, value)
 VALUES ('version', COALESCE(NULLIF(current_setting('custom.version', true), ''), 'unknown'))
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+-- The reputation_tracker schema the ledger reads its voters from (custom.reptracker_schema,
+-- set by install_app.sh --reptracker-schema), refreshed on every install, and the voter
+-- lookup compiled against it.
+INSERT INTO app_config (key, value)
+VALUES ('reptracker_schema', COALESCE(NULLIF(current_setting('custom.reptracker_schema', true), ''), 'reptracker_app'))
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+-- reputation_tracker's committed reputation of an L1 account (no row while it has none).
+DO $$
+BEGIN
+  EXECUTE format($f$
+    CREATE OR REPLACE FUNCTION voter_standing(_voter_id INT)
+    RETURNS TABLE(reputation BIGINT, is_implicit BOOLEAN)
+    LANGUAGE sql
+    STABLE
+    AS $b$
+      SELECT ar.reputation, ar.is_implicit FROM %I.account_reputations ar WHERE ar.account_id = _voter_id
+    $b$
+  $f$, (SELECT value FROM app_config WHERE key = 'reptracker_schema'));
+END
+$$;
 
 -- ---------------------------------------------------------------------------
 -- The hivemind contract: a stable read view of validly-attested bridged comments.
@@ -489,6 +584,156 @@ AS $$
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Reputation pass: the L1 votes on a bridged post count toward its attester's lite
+-- reputation, computed with reputation_tracker's formula. A vote counts only while the post
+-- is claimed as of the vote's block: attested in that block or earlier and not retracted by
+-- then (whether the attestation is still current does not matter). Any other vote on a gate
+-- comment is the gate's alone -- reputation_tracker credits it there -- so a gate cannot pin
+-- votes on a lite account that never signed the post.
+-- ---------------------------------------------------------------------------
+
+-- reptracker_backend.calculate_account_reputations for the pair (lite author, L1 voter): the
+-- author's state is lite_reputations, the voter's reputation_tracker's committed one, the
+-- phases and conditions are reputation_tracker's. Its self-vote branch is omitted: a lite
+-- account never votes.
+CREATE OR REPLACE FUNCTION apply_reputation_vote(_author TEXT, _voter_id INT, _rshares BIGINT, _prev_rshares BIGINT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_posts, public
+AS $$
+DECLARE
+  __changed          BOOLEAN := FALSE;
+  __author_rep       BIGINT;
+  __author_implicit  BOOLEAN;
+  __voter_rep        BIGINT;
+  __voter_implicit   BOOLEAN;
+  __scaling_bits     INT    := reptracker_backend.reputation_scaling_bits();
+  __prev_scaled      BIGINT := _prev_rshares >> __scaling_bits;
+  __rshares_scaled   BIGINT := _rshares >> __scaling_bits;
+BEGIN
+  SELECT lr.reputation, lr.is_implicit INTO __author_rep, __author_implicit
+  FROM lite_reputations lr WHERE lr.name = _author;
+  SELECT vs.reputation, vs.is_implicit INTO __voter_rep, __voter_implicit
+  FROM voter_standing(_voter_id) vs;
+  __author_rep      := COALESCE(__author_rep, 0);
+  __author_implicit := COALESCE(__author_implicit, TRUE);
+  __voter_rep       := COALESCE(__voter_rep, 0);
+  __voter_implicit  := COALESCE(__voter_implicit, TRUE);
+
+  -- undo the voter's previous vote on the post; a downvote only if the voter outranks the
+  -- author without it
+  IF NOT __author_implicit AND __voter_rep >= 0 AND
+     (_prev_rshares >= 0 OR (NOT __voter_implicit AND __voter_rep > __author_rep - __prev_scaled)) THEN
+    __author_rep      := __author_rep - __prev_scaled;
+    __author_implicit := __author_rep = 0;
+    __changed         := TRUE;
+  END IF;
+
+  -- apply the new vote; a downvote only from a voter who outranks the author
+  IF __voter_rep >= 0 AND
+     (_rshares >= 0 OR (NOT __voter_implicit AND __voter_rep > __author_rep)) THEN
+    __author_rep      := __author_rep + __rshares_scaled;
+    __author_implicit := FALSE;
+    __changed         := TRUE;
+  END IF;
+
+  IF __changed THEN
+    INSERT INTO lite_reputations (name, reputation, is_implicit)
+    VALUES (_author, __author_rep, __author_implicit)
+    ON CONFLICT (name) DO UPDATE
+      SET reputation = EXCLUDED.reputation, is_implicit = EXCLUDED.is_implicit;
+  END IF;
+END
+$$;
+
+-- The range's events on bridged posts, one at a time in chain order (each vote's effect
+-- depends on the author's reputation the earlier ones left): the three operations
+-- reputation_tracker reads, and the retractions recorded in the range, placed at the start of
+-- their block (block-by-block processing runs a block's L2 ops before this pass). The
+-- attestation and retraction a vote is judged by are evaluated as of the vote's block, so
+-- the result does not depend on the range size.
+--   effective_comment_vote_operation  a counted vote: the voter's previous counted vote on the
+--                                      post (lite_active_votes) is undone, the new one applied
+--   delete_comment_operation, retract the post's counted votes are undone (rshares 0) and dropped
+--   comment_payout_update_operation   the post's counted votes are dropped (final)
+-- Driven by the block range over HAF's (op_type_id, block_num) index joined to bridge_posts,
+-- as index_bridge_comments and index_rewards read, never account_operations.
+CREATE OR REPLACE FUNCTION index_reputation(_first_block INT, _last_block INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_posts, hive, hafd, public
+AS $$
+DECLARE
+  __vote_type_id   SMALLINT := (SELECT id FROM hafd.operation_types
+                                WHERE name = 'hive::protocol::effective_comment_vote_operation');
+  __delete_type_id SMALLINT := (SELECT id FROM hafd.operation_types
+                                WHERE name = 'hive::protocol::delete_comment_operation');
+  __payout_type_id SMALLINT := (SELECT id FROM hafd.operation_types
+                                WHERE name = 'hive::protocol::comment_payout_update_operation');
+  -- no bridged post before the first gate registration
+  __first_gate_block INT := (SELECT min(registered_block) FROM bridge_gates);
+  __e        RECORD;
+  __v        RECORD;
+  __voter_id INT;
+  __prev     BIGINT;
+BEGIN
+  IF __first_gate_block IS NULL THEN
+    RETURN;
+  END IF;
+
+  FOR __e IN
+    SELECT ev.*
+    FROM (
+      SELECT rc.retracted_block AS block_num, 0::BIGINT AS op_id, NULL::SMALLINT AS op_type_id,
+             bp.l1_author, bp.permlink, bp.attester, NULL::TEXT AS voter, NULL::BIGINT AS rshares
+      FROM reputation_claims rc
+      JOIN bridge_posts bp ON bp.l1_author = rc.l1_author AND bp.permlink = rc.permlink
+      WHERE rc.retracted_block BETWEEN _first_block AND _last_block
+      UNION ALL
+      SELECT ov.block_num, ov.id, ov.op_type_id, bp.l1_author, bp.permlink, bp.attester,
+             ov.body_value->>'voter', (ov.body_value->>'rshares')::BIGINT
+      FROM operations_view ov                        -- context view: fork-aware
+      JOIN bridge_posts bp ON bp.l1_author = ov.body_value->>'author'
+                          AND bp.permlink  = ov.body_value->>'permlink'
+      WHERE ov.op_type_id IN (__vote_type_id, __delete_type_id, __payout_type_id)
+        AND ov.block_num BETWEEN GREATEST(_first_block, __first_gate_block + 1) AND _last_block
+    ) ev
+    ORDER BY ev.block_num, ev.op_id
+  LOOP
+    IF __e.op_type_id = __payout_type_id THEN
+      DELETE FROM lite_active_votes WHERE l1_author = __e.l1_author AND permlink = __e.permlink;
+
+    ELSIF __e.op_type_id = __vote_type_id THEN
+      CONTINUE WHEN NOT EXISTS (
+        SELECT 1 FROM reputation_claims rc
+        WHERE rc.l1_author = __e.l1_author AND rc.permlink = __e.permlink
+          AND rc.attested_block <= __e.block_num
+          AND (rc.retracted_block IS NULL OR rc.retracted_block > __e.block_num));
+      SELECT av.id INTO __voter_id FROM accounts_view av WHERE av.name = __e.voter LIMIT 1;
+      SELECT lav.rshares INTO __prev FROM lite_active_votes lav
+      WHERE lav.l1_author = __e.l1_author AND lav.permlink = __e.permlink AND lav.voter_id = __voter_id;
+      INSERT INTO lite_active_votes (l1_author, permlink, voter_id, rshares)
+      VALUES (__e.l1_author, __e.permlink, __voter_id, __e.rshares)
+      ON CONFLICT (l1_author, permlink, voter_id) DO UPDATE SET rshares = EXCLUDED.rshares;
+      PERFORM apply_reputation_vote(__e.attester, __voter_id, __e.rshares, COALESCE(__prev, 0));
+
+    ELSE   -- the gate deleted the post, or its attester retracted it
+      FOR __v IN
+        SELECT lav.voter_id, lav.rshares FROM lite_active_votes lav
+        WHERE lav.l1_author = __e.l1_author AND lav.permlink = __e.permlink
+        ORDER BY lav.voter_id
+      LOOP
+        PERFORM apply_reputation_vote(__e.attester, __v.voter_id, 0, __v.rshares);
+      END LOOP;
+      DELETE FROM lite_active_votes WHERE l1_author = __e.l1_author AND permlink = __e.permlink;
+    END IF;
+  END LOOP;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
 -- App callbacks — the only business logic the framework needs.
 -- ---------------------------------------------------------------------------
 
@@ -571,6 +816,11 @@ BEGIN
 
     UPDATE bridge_posts SET attested_hash = __attest_hash, attested_block = _block_num
       WHERE l1_author = __bp.l1_author AND permlink = __bp.permlink;
+    -- the post's votes count toward the attester from its first attestation on
+    INSERT INTO reputation_claims (l1_author, permlink, attested_block)
+    VALUES (__bp.l1_author, __bp.permlink, _block_num)
+    ON CONFLICT (l1_author, permlink) DO UPDATE
+      SET attested_block = COALESCE(reputation_claims.attested_block, EXCLUDED.attested_block);
 
   ELSIF _op->>'method' = 'retract_post' THEN
     SELECT * INTO __bp FROM bridge_posts
@@ -588,6 +838,13 @@ BEGIN
 
     UPDATE bridge_posts SET retracted_block = _block_num
       WHERE l1_author = __bp.l1_author AND permlink = __bp.permlink;
+    -- and stop counting from the first retraction, which also cancels the votes counted so
+    -- far: index_reputation does that at this block's position in the range, after the votes
+    -- of the earlier blocks (this op runs before the range's votes are applied)
+    INSERT INTO reputation_claims (l1_author, permlink, retracted_block)
+    VALUES (__bp.l1_author, __bp.permlink, _block_num)
+    ON CONFLICT (l1_author, permlink) DO UPDATE
+      SET retracted_block = COALESCE(reputation_claims.retracted_block, EXCLUDED.retracted_block);
   END IF;
 END
 $$;
@@ -596,8 +853,9 @@ $$;
 -- Main loop. Like l2.app_main, but per block range it FIRST indexes disavowed gate
 -- comments (so an attest in the range sees its target -- a comment is always in the same
 -- or an earlier block than its attest, and within a block its op-id is lower) and THEN
--- runs the framework driver for our custom_jsons. Gated on {l2, lite_account} so we never
--- run ahead of the authority/account state we depend on.
+-- runs the framework driver for our custom_jsons. Gated on {l2, lite_account,
+-- reputation_tracker} so we never run ahead of the authority/account/reputation state we
+-- depend on.
 --
 -- No SET search_path (must stay non-atomic for app_next_iteration's commits); it inherits
 -- the caller's path, which puts this app's schema first so context views / l2_* tables /
@@ -610,9 +868,11 @@ $$;
 -- attest_post that claims it, so it is indexed before that attestation is processed.
 -- The result must not depend on the range size (see index_bridge_comments and the
 -- register_gate branch of l2_apply for how a gate registered mid-range is handled).
--- Payouts come LAST, once every bridge comment of the range is indexed (including those of
--- a gate registered mid-range): a payout always follows its comment, so block-by-block
--- processing has indexed the comment by then too.
+-- Payouts and votes come LAST, once every bridge comment of the range is indexed (including
+-- those of a gate registered mid-range) and every attestation and retraction of the range is
+-- recorded: a payout or vote always follows its comment, so block-by-block processing has
+-- indexed the comment by then too, and index_reputation judges each vote by the claim as of
+-- its own block.
 -- search_path pinned (no transaction control here) so context views / l2_* tables /
 -- callbacks resolve unqualified from a driver session as well.
 CREATE OR REPLACE PROCEDURE process_blocks(_block_range hive.blocks_range)
@@ -623,12 +883,13 @@ BEGIN
   PERFORM index_bridge_comments(_block_range.first_block, _block_range.last_block);
   PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block, current_schema());
   PERFORM index_rewards(_block_range.first_block, _block_range.last_block);
+  PERFORM index_reputation(_block_range.first_block, _block_range.last_block);
 END
 $$;
 
 -- Main loop — the generic framework driver (classic eternal CALL / bounded test form);
--- it dispatches each range to process_blocks above. Gated on {l2, lite_account} by
--- the HAF application registry (registration below).
+-- it dispatches each range to process_blocks above. Gated on {l2, lite_account,
+-- reputation_tracker} by the HAF application registry (registration below).
 -- No SET search_path (must stay non-atomic for app_next_iteration's commits).
 CREATE OR REPLACE PROCEDURE main(IN _context hive.context_name, IN _max_block INT = NULL)
 LANGUAGE plpgsql
@@ -638,6 +899,12 @@ BEGIN
 END
 $$;
 
+-- Dependencies are named by context: l2.register_app resolves each to the registered
+-- application that holds it (l2_framework#13), so reputation_tracker is depended on under
+-- whatever name it registered (`reputation_tracker`; installs that predate that keep the
+-- schema name). The precondition block above has checked that such an application exists.
 SELECT l2.register_app('lite_posts'::hive.context_name,
-                       ARRAY['l2', 'lite_account']::hive.context_name[],
+                       ARRAY['l2', 'lite_account',
+                             (SELECT value FROM app_config WHERE key = 'reptracker_schema')
+                       ]::hive.context_name[],
                        'lite_posts.process_blocks');

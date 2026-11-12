@@ -10,11 +10,14 @@
 #              (openapi/lite-api.json valid and naming exactly the lite.* methods served);
 #              sqlfluff over the SQL, report-only as CI's lint_sql_scripts is (a skipped
 #              case naming the count)
-#   - install  the l2_framework and lite_account baked into the image, then
+#   - install  the l2_framework and lite_account baked into the image, scripts/install_app.sh
+#              (refused: no reputation_tracker yet), the image's reputation_tracker, then
 #              scripts/install_app.sh, into the image's HAF database; then the app once
 #              more: the second run must find the context and skip, not fail
 #   - e2e      tests/integration/test_lite_posts.py under HAF's test-tools harness, as
-#              CI's test_e2e runs it (scripts/run_e2e_test.sh): e2e.xml
+#              CI's test_e2e runs it (scripts/run_e2e_test.sh), with the image's checkouts
+#              as L2_FRAMEWORK_DIR, LITE_ACCOUNT_DIR and REPUTATION_TRACKER_DIR=/reputation_tracker:
+#              e2e.xml
 #
 # install and e2e need PostgreSQL (and e2e hived), so they run inside the HAF
 # testnet image (this project's runtime) through its own entrypoint, which starts

@@ -10,17 +10,19 @@
 # sqlfluff (CI's lint_sql_scripts, at a release that runs on the image's Python 3.14), rfc8785 + psycopg (tests/jcs), openapi-spec-validator (scripts/check_openapi.py), pipx + poetry and the
 # HAF test-tools harness (haf_src/tests/integration/haf-local-tools) of the HAF commit
 # the base image was built from, installed as the image's `hived` user (uid 1000, the
-# uid AIDEV runs the container as) — and the l2_framework and lite_account checkouts the e2e installs first
-# (CI's L2_FRAMEWORK_* and LITE_ACCOUNT_* clones), pinned here by commit.
+# uid AIDEV runs the container as) — and the l2_framework, lite_account and reputation_tracker checkouts the e2e installs first
+# (CI's L2_FRAMEWORK_*, LITE_ACCOUNT_* and REPUTATION_TRACKER_* clones), pinned here by commit.
 #
 # Base: hive/haf/testnet:6f476cfd = HAF develop 46558ea2 (the L2 digest/pubkey C
 # functions). Re-pin HAF's two ARGs together; L2_FRAMEWORK_COMMIT and LITE_ACCOUNT_COMMIT follow
-# hive/l2_framework and hive/lite_account master. Build with .aidev/runtime/build.sh.
+# hive/l2_framework and hive/lite_account master, REPUTATION_TRACKER_COMMIT hive/reputation_tracker
+# develop (the formula lite reputation ports). Build with .aidev/runtime/build.sh.
 FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:34b5e138ffadfea20f4bc86cc6cc1ba1d774534970ee2d195e6c0927cd32061f
 
 ARG HAF_COMMIT=46558ea2e814fb3af0365896ea7a7a02f4a327a2
-ARG L2_FRAMEWORK_COMMIT=bfe78bb3db7b4f1e0f10ae0d080437cc6af71d79
-ARG LITE_ACCOUNT_COMMIT=e36a7728d7c48317c85006e85016c3ebf9fbf052
+ARG L2_FRAMEWORK_COMMIT=c3c16f6068a2f6fc5c12fed894b65bc036fa6473
+ARG LITE_ACCOUNT_COMMIT=65826681142cb658bb6ba899175c616b2599590f
+ARG REPUTATION_TRACKER_COMMIT=1ec5907eab1c31963c2312ffc2dca2acb0c799e4
 ARG POETRY_VERSION=2.1.3
 ARG SQLFLUFF_VERSION=4.4.0
 ARG OPENAPI_SPEC_VALIDATOR_VERSION=0.9.0
@@ -34,7 +36,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && python3.14 -m pip install -q --break-system-packages "sqlfluff==${SQLFLUFF_VERSION}" rfc8785 "psycopg[binary]" \
        "openapi-spec-validator==${OPENAPI_SPEC_VALIDATOR_VERSION}" \
-    && mkdir /haf_src /l2_framework /lite_account && chown hived:users /haf_src /l2_framework /lite_account
+    && mkdir /haf_src /l2_framework /lite_account /reputation_tracker && chown hived:users /haf_src /l2_framework /lite_account /reputation_tracker
 
 # The suites reach PostgreSQL over localhost TCP as haf_admin (test-tools' DB_URL);
 # the entrypoint renders this into pg_hba.conf, as run_e2e_test.sh patches it in CI.
@@ -47,9 +49,10 @@ RUN cd /haf_src \
     && git init -q && git remote add origin https://gitlab.syncad.com/hive/haf.git \
     && git fetch -q --depth 1 origin "${HAF_COMMIT}" && git checkout -q FETCH_HEAD \
     && rm -rf .git
-# The two apps this one depends on (hive/l2_framework and hive/lite_account master at
-# L2_FRAMEWORK_COMMIT / LITE_ACCOUNT_COMMIT): the e2e installs both before the app, as
-# CI's test_e2e does from clones.
+# The apps this one depends on (hive/l2_framework and hive/lite_account master at
+# L2_FRAMEWORK_COMMIT / LITE_ACCOUNT_COMMIT, hive/reputation_tracker develop at
+# REPUTATION_TRACKER_COMMIT): the e2e installs them before the app, as CI's test_e2e
+# does from clones.
 RUN cd /l2_framework \
     && git init -q && git remote add origin https://gitlab.syncad.com/hive/l2_framework.git \
     && git fetch -q --depth 1 origin "${L2_FRAMEWORK_COMMIT}" && git checkout -q FETCH_HEAD \
@@ -57,6 +60,10 @@ RUN cd /l2_framework \
 RUN cd /lite_account \
     && git init -q && git remote add origin https://gitlab.syncad.com/hive/lite_account.git \
     && git fetch -q --depth 1 origin "${LITE_ACCOUNT_COMMIT}" && git checkout -q FETCH_HEAD \
+    && rm -rf .git
+RUN cd /reputation_tracker \
+    && git init -q && git remote add origin https://gitlab.syncad.com/hive/reputation_tracker.git \
+    && git fetch -q --depth 1 origin "${REPUTATION_TRACKER_COMMIT}" && git checkout -q FETCH_HEAD \
     && rm -rf .git
 RUN python3.14 -m pip install -q --user --break-system-packages pipx \
     && python3.14 -m pipx install "poetry==${POETRY_VERSION}" \
