@@ -120,6 +120,36 @@ step_install() {
         cat "$out/install-no-role.log"; echo "install did not warn about the missing hivemind role"; return 1; }
 }
 
+# Runs after step_install. docker stop's SIGTERM must end process_blocks.sh within seconds,
+# with exit 0 and its CALL main cancelled server-side; a psql failure must stay non-zero.
+step_process_blocks() {
+    local log="$out/process-blocks.log" pid rc=0 t0 i active
+    local session="SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lite_posts_processing'"
+    scripts/process_blocks.sh "--postgres-url=$db_url?application_name=lite_posts_processing" > "$log" 2>&1 &
+    pid=$!
+    for i in $(seq 120); do
+        active=$(psql "$db_url" -tAc "$session AND state = 'active' AND query LIKE 'CALL main%'")
+        [ "$active" = 1 ] && break
+        kill -0 "$pid" 2>/dev/null || { cat "$log"; echo "process_blocks.sh exited before CALL main ran"; return 1; }
+        sleep 0.5
+    done
+    [ "$active" = 1 ] || { cat "$log"; echo "CALL main never ran (try $i)"; kill -KILL "$pid"; return 1; }
+    t0=$(date +%s)
+    kill -TERM "$pid"
+    wait "$pid" || rc=$?
+    cat "$log"
+    [ "$rc" = 0 ] || { echo "process_blocks.sh exited $rc on SIGTERM, expected 0"; return 1; }
+    [ $(( $(date +%s) - t0 )) -lt 10 ] || { echo "process_blocks.sh took $(( $(date +%s) - t0 ))s to stop"; return 1; }
+    for i in $(seq 20); do
+        [ "$(psql "$db_url" -tAc "$session")" = 0 ] && break
+        sleep 0.25
+    done
+    [ "$(psql "$db_url" -tAc "$session")" = 0 ] || { echo "the lite_posts_processing session outlived the stop"; return 1; }
+    if scripts/process_blocks.sh "--postgres-url=postgresql://haf_admin@127.0.0.1:1/haf_block_log" > "$out/process-blocks-fail.log" 2>&1; then
+        cat "$out/process-blocks-fail.log"; echo "process_blocks.sh exited 0 with the database unreachable"; return 1
+    fi
+}
+
 step_e2e() {
     # As scripts/run_e2e_test.sh: the test modules are staged into the harness's
     # applications dir (it provides the haf_node fixture); only ours are run.
@@ -140,7 +170,7 @@ step_e2e() {
 
 for s in ${L2_CHECK_STEPS:?L2_CHECK_STEPS must list the steps}; do
     case "$s" in
-        install) run install step_install ;;
+        install) run install step_install; run process_blocks step_process_blocks ;;
         e2e) run e2e step_e2e ;;
         *) echo "unknown step: $s" >&2; status=1 ;;
     esac

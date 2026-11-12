@@ -40,7 +40,33 @@ echo "Starting lite_posts processing (stop-at=${BLOCK_LIMIT})..."
 # Record startup time so a container healthcheck can confirm the processor started.
 date -uIseconds > /tmp/lite_posts_startup_time.txt
 
+# psql runs in the background so a stop (docker stop's SIGTERM, or SIGINT) reaches this
+# shell: bash defers traps while a foreground child runs, and as a container's PID 1 it
+# would otherwise ignore SIGTERM. The stop is passed on as SIGINT, which makes psql cancel
+# CALL main (its transaction rolls back) and, under ON_ERROR_STOP, exit.
+stop_requested=0
+trap 'stop_requested=1' TERM INT
+
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "\timing" \
   -c "SET SEARCH_PATH TO ${SCHEMA}, hive, hafd, public;" \
-  -c "CALL main('${SCHEMA}'::hive.context_name, ${BLOCK_LIMIT});"
+  -c "CALL main('${SCHEMA}'::hive.context_name, ${BLOCK_LIMIT});" &
+psql_pid=$!
+
+rc=0
+wait "$psql_pid" || rc=$?
+
+if [ "$stop_requested" = 1 ]; then
+  echo "Stop requested; cancelling lite_posts processing..."
+  # A background job starts with SIGINT ignored and psql installs its cancel handler only
+  # once connected, so repeat the SIGINT until it takes; SIGTERM if it never does.
+  for _ in $(seq 20); do
+    kill -INT "$psql_pid" 2>/dev/null || break
+    sleep 0.25
+  done
+  kill -TERM "$psql_pid" 2>/dev/null || true
+  wait "$psql_pid" || true
+  echo "lite_posts processing stopped."
+  exit 0
+fi
+exit "$rc"
