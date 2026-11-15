@@ -494,8 +494,9 @@ $$;
 -- 28 bits of md5(name), stable across installs and negative, so never a hivemind account id
 -- (two lite accounts may, rarely, share one). A view so hivemind's role needs no grant on
 -- lite_account or the HAF block tables.
--- The block times are correlated point reads on the block views: a join pushes no equality
--- through their UNION, so hafd.blocks would be walked up to the context's bound.
+-- The block times are correlated point reads on the block views, a probe of hafd.blocks by
+-- num on any HAF (before haf#339 a join pushed no equality through the views' UNION and
+-- walked hafd.blocks up to the context's bound).
 CREATE OR REPLACE VIEW lite_posts.lite_profiles AS
   SELECT la.name,
          'did:lite:' || la.name                                   AS did,

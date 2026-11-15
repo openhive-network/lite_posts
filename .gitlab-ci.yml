@@ -16,8 +16,9 @@ variables:
   # develop's last source commit, not necessarily its head. HAF_COMMIT selects the HAF
   # checkout cloned for the test-tools harness (tests/integration/haf-local-tools).
   # The v-l2-… tag survives hive/haf's registry cleanup (sha-named tags are deleted after
-  # 7 days; this is the same manifest the former testnet:6f476cfd named).
-  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:v-l2-6f476cfd"
+  # 7 days; this wraps the manifest testnet:f5edbb9e named: HAF develop f5edbb9e,
+  # hive 1.28.9 on PostgreSQL 18.7).
+  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:v-l2-f5edbb9e"
   HAF_COMMIT: "develop"
   # lite_posts is a CONSUMER of the l2_framework, the lite_account app AND reputation_tracker:
   # all three are installed first (schemas `l2`, `lite_account` and `reptracker_app`). Clone
