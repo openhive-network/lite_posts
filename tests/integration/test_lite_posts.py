@@ -731,9 +731,9 @@ def stock(session, fn: str, params, *extra: bool):
 def unbounded_block_scans(session, query: str, params: dict) -> list[dict]:
     """The scans of HAF's block tables in the query's plan that carry no equality on `num`.
 
-    A join on a block view pushes no equality through the view's UNION, so its only condition
-    on hafd.blocks is the context bound (`num <= ...`): fine on a testnet, the whole table on
-    mainnet. The plan's shape shows it whatever the table size.
+    A scan whose only condition on hafd.blocks is the context bound (`num <= ...`) or a range is
+    fine on a testnet and the whole table on mainnet. The plan's shape shows it whatever the
+    table size.
     """
     plan = session.execute(text(f"EXPLAIN (VERBOSE, FORMAT JSON) {query}"), params).scalar()
     plan = json.loads(plan) if isinstance(plan, str) else plan
@@ -1386,10 +1386,9 @@ def test_lite_posts_attestation(haf_node, record_property):
         ("SELECT EXISTS (SELECT 1 FROM lite_posts.lite_profiles lp WHERE lp.name = :n)", {"n": "alice"}),
     ):
         assert unbounded_block_scans(session, query, params) == [], query
-    unbounded = unbounded_block_scans(session, f"SELECT b.created_at FROM {LA_SCHEMA}.lite_accounts la"
-                                      f" JOIN {LA_SCHEMA}.blocks_view b ON b.num = la.created_block"
-                                      " WHERE la.name = :n", {"n": "alice"})
-    assert any(u["Relation Name"] == "blocks" for u in unbounded), unbounded   # the guard sees the trap
+    unbounded = unbounded_block_scans(session, f"SELECT max(b.created_at) FROM {LA_SCHEMA}.blocks_view b"
+                                      " WHERE b.num >= :b", {"b": registered("alice")})
+    assert any(u["Relation Name"] == "blocks" for u in unbounded), unbounded   # the guard sees a walk
 
     # An extension app serving through the seam (as lite_social does): it adds lite.get_frob,
     # pre-empts lite.get_profile for bob only, and survives a lite_posts reinstall.
