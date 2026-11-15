@@ -35,6 +35,16 @@ done
 
 POSTGRES_ACCESS=${POSTGRES_URL:-"postgresql://$POSTGRES_USER@$POSTGRES_HOST:$POSTGRES_PORT/haf_block_log?application_name=lite_posts_processing"}
 
+# With LOG_FILE set, all output is also appended to it (haf_api_node keeps it in the
+# datadir). tee -i ignores a terminal's SIGINT to the process group, so it outlives the
+# stop below; on exit this shell closes the pipe and waits for tee, which would otherwise
+# be killed with the container's PID 1 before writing the last lines.
+if [ -n "${LOG_FILE:-}" ]; then
+  exec > >(exec tee -ia "$LOG_FILE") 2>&1
+  log_pid=$!
+  trap 'exec >&- 2>&-; wait "$log_pid" || true' EXIT
+fi
+
 echo "Starting lite_posts processing (stop-at=${BLOCK_LIMIT})..."
 
 # Record startup time so a container healthcheck can confirm the processor started.
