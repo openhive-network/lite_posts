@@ -13,13 +13,13 @@
 # uid AIDEV runs the container as) — and the l2_framework, lite_account and reputation_tracker checkouts the e2e installs first
 # (CI's L2_FRAMEWORK_*, LITE_ACCOUNT_* and REPUTATION_TRACKER_* clones), pinned here by commit.
 #
-# Base: hive/haf/testnet:342a9ff2 (kept as v-l2-342a9ff2) = HAF develop 342a9ff2 (hive
-# develop 5bd32b23 with the p2p programme and chainbase/index changes, the L2 digest/pubkey C functions). Re-pin HAF's two ARGs together; L2_FRAMEWORK_COMMIT and LITE_ACCOUNT_COMMIT follow
+# Base: hive/haf/testnet:c7f79db4 (kept as v-l2-c7f79db4) = HAF develop c7f79db4 (hive
+# develop 03e81875 with the p2p hardening and peer expansion on by default, the L2 digest/pubkey C functions). Re-pin HAF's two ARGs together; L2_FRAMEWORK_COMMIT and LITE_ACCOUNT_COMMIT follow
 # hive/l2_framework and hive/lite_account master, REPUTATION_TRACKER_COMMIT hive/reputation_tracker
 # develop (the formula lite reputation ports). Build with .aidev/runtime/build.sh.
-FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:d6714e7af5f1890b843f89848339feba8f80e23cbdd33b72942346ecaabc6c36
+FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459
 
-ARG HAF_COMMIT=342a9ff2390a3a92f4478725b2371ab1e714959e
+ARG HAF_COMMIT=c7f79db49d7aca2337ad65d55211310fb5bc7a5d
 ARG L2_FRAMEWORK_COMMIT=c3c16f6068a2f6fc5c12fed894b65bc036fa6473
 ARG LITE_ACCOUNT_COMMIT=65826681142cb658bb6ba899175c616b2599590f
 ARG REPUTATION_TRACKER_COMMIT=1ec5907eab1c31963c2312ffc2dca2acb0c799e4
