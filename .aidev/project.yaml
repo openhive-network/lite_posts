@@ -33,7 +33,7 @@ branches:
 # run-checks.sh fails with that reason otherwise.
 environment:
   kind: "container"
-  image: "registry.gitlab.syncad.com/hive/lite_posts/aidev-tests@sha256:d56cc3558a6ab28e3b182120c6583437374a7d0813ac1d54b6a2efbbe4637980"
+  image: "registry.gitlab.syncad.com/hive/lite_posts/aidev-tests@sha256:501b7a35a561a424fa6ea383a9c524f73a2b8f49688d72ce44bce9d971c780b3"
   inputs: [".aidev/runtime/Dockerfile"]
 
 issues:
