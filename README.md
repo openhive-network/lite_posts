@@ -29,9 +29,18 @@ that account a gate — so you cannot attest a post you did not author.
 
 | op | args | authority | effect |
 |---|---|---|---|
-| `register_gate` | `{ account }` | `(did:hive:account, posting)` — the gate's own L1 key | adds `account` to `bridge_gates` (so its disavowed comments get indexed) |
+| `register_gate` | `{ account, gateway_url? }` | `(did:hive:account, posting)` — the gate's own L1 key | adds `account` to `bridge_gates` (so its disavowed comments get indexed from the next block on), with `gateway_url`; a re-registration only replaces `gateway_url` (see below) |
 | `attest_post` | `{ author, l1_author, permlink, content_hash, content_alg }` | `(did:lite:author, posting)` | marks the current version of the bridged comment `(l1_author, permlink)` attested by `author`; re-attestable (after an edit, or again for the same version) |
 | `retract_post` | `{ author, l1_author, permlink }` | `(did:lite:author, posting)` | records the attester's withdrawal of the bridged comment (`retracted_block`), independent of whether the gate's L1 delete happened |
+
+`gateway_url` is the public base URL of the gateway that holds the gate's posting key, the one
+an edit or delete of the gate's bridged posts has to go through; `lite.get_profile` of the gate
+returns it. It is valid when it is a JSON string holding an absolute `http://` or `https://`
+URL (scheme case-insensitive, a non-empty host part, no ASCII whitespace or control
+characters) of at most 512 bytes; an absent or invalid value is stored as NULL and the
+registration is applied anyway. Registering a gate again sets `gateway_url` to that
+operation's value (absent or invalid clears it) and keeps `registered_block`, so which of the
+gate's comments are indexed does not change.
 
 `content_hash = hive.l2_transaction_digest(content, NULL)` — i.e. `sha256(chain_id ||
 JCS(content))` over the canonical content object `{ parent_author, parent_permlink, title,
@@ -336,8 +345,11 @@ it has none). `id` is app-local: `-1` minus the first 28 bits of `md5(name)` —
 stable and negative, so never a hivemind account id (two lite accounts may, rarely, share
 one). An unregistered name, or any other DID, gets hivemind's
 `[{"<account>": "account does not exist"}]`. For an L1 account it is hivemind's
-`bridge_api_get_profile`, plus `"lite": {"gateway": true, "pools": []}` when the account is a
-registered gate (`bridge_gates`); `pools` stays empty, as lite_posts keeps no pools.
+`bridge_api_get_profile`, plus `"lite": {"gateway": true, "gateway_url": <url or null>,
+"pools": []}` when the account is a registered gate (`bridge_gates`): `gateway_url` is the URL
+the gate's latest `register_gate` named (null when it named none or an invalid one), so a
+frontend can tell which gateway owns the gate's bridged posts; `pools` stays empty, as
+lite_posts keeps no pools.
 `bridge.get_profile` is not intercepted: compat frontends keep the stock profile.
 
 ### `lite.get_info`
@@ -513,8 +525,17 @@ REPUTATION_TRACKER_DIR=/path/to/reputation_tracker \
 
 ## Tables
 
-- `bridge_gates(account_name, …)` — registered gate accounts (a scan/throughput
-  optimization for the indexing pass; not a security primitive).
+- `bridge_gates(account_name, registered_block, gateway_url)` — registered gate accounts (a
+  scan/throughput optimization for the indexing pass; not a security primitive) and the
+  gateway URL of the latest registration. `gateway_url` is added by the install to a
+  deployment that predates it (existing rows NULL until the gate re-registers).
+  `bridge_gates` is registered with HAF, whose event trigger rebuilds the shadow table on that
+  `ALTER` and refuses it while the shadow table holds rows of still-reversible blocks: stop
+  block processing, re-run `scripts/install_app.sh`, then restart it. If the install fails
+  with "Cannot edit structure of registered tables when some rows are not rewinded", a gate
+  registered in a block that was still reversible when the context last ran: restart block
+  processing until HAF's irreversible block has passed that registration (the context's own
+  iterations clear the shadow rows), then stop it and install again.
 - `bridge_posts(l1_author, permlink, attester, current_hash, comment_op_id, comment_block,
   attested_hash, attested_block, deleted_block, retracted_block)` — one row per disavowed
   gate comment, tracking its latest version; `attested_*` set when claimed.
