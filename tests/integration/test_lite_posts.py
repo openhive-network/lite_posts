@@ -26,6 +26,12 @@ Scenarios (all comments posted by the registered gate unless noted):
   unreg-gate    : attest a marked comment from an UNregistered account      -> rejected
                   (never indexed -> the registry filter working).
   self-auth     : register_gate for another account, wrong signer          -> auth_failed.
+  gateway-url   : gate1 registers without gateway_url (NULL), then re-registers with one
+                  after posting -> the URL is stored, registered_block and the indexed
+                  comments unchanged, the comments still attestable; in the mid-batch range
+                  gate3 registers with a URL and re-registers with another -> the same row
+                  block-by-block processing gives; gate4's invalid URLs (scheme, over 512
+                  bytes) are stored as NULL, a re-registration clearing a valid one.
 
 Per-version scenarios (a gate edit = another comment_operation for the same permlink):
   edit-reattest : gate edits an attested comment -> not current; alice attests the new hash
@@ -224,8 +230,9 @@ def register_account_op(name: str, owner: dict, posting: dict) -> dict:
     return {"method": "register_account", "args": {"name": name, "owner": owner, "posting": posting}}
 
 
-def register_gate_op(account: str) -> dict:
-    return {"method": "register_gate", "args": {"account": account}}
+def register_gate_op(account: str, gateway_url: Any = None) -> dict[str, Any]:
+    args: dict[str, Any] = {"account": account} if gateway_url is None else {"account": account, "gateway_url": gateway_url}
+    return {"method": "register_gate", "args": args}
 
 
 def retract_op(author: str, l1_author: str, permlink: str) -> dict:
@@ -263,6 +270,24 @@ def gate_registered(session, account: str) -> bool:
     return session.execute(
         text("SELECT 1 FROM lite_posts.bridge_gates WHERE account_name = :a"), {"a": account}
     ).scalar() is not None
+
+
+def gate_row(session: Any, account: str) -> tuple[int, str | None] | None:
+    """(registered_block, gateway_url) of a registered gate, or None."""
+    row = session.execute(text("SELECT registered_block, gateway_url FROM lite_posts.bridge_gates WHERE account_name = :a"),
+                          {"a": account}).one_or_none()
+    return None if row is None else (row[0], row[1])
+
+
+def register_gate_blocks(session: Any, account: str) -> list[int]:
+    """The blocks of the custom_jsons carrying a register_gate for the account, in chain order."""
+    return [b for (b,) in session.execute(text(
+        "SELECT o.block_num FROM hive.operations_view o"
+        " JOIN hafd.operation_types t ON t.id = o.op_type_id"
+        " WHERE t.name = 'hive::protocol::custom_json_operation' AND o.body::jsonb->'value'->>'id' = :app"
+        "   AND ((o.body::jsonb->'value'->>'json')::jsonb)->'operations'"
+        "       @> jsonb_build_array(jsonb_build_object('method', 'register_gate', 'args', jsonb_build_object('account', :a)))"
+        " ORDER BY o.id"), {"app": LP, "a": account}).fetchall()]
 
 
 def bridge_indexed(session, l1_author: str, permlink: str) -> bool:
@@ -821,6 +846,8 @@ def test_lite_posts_attestation(haf_node, record_property):
 
     assert gate_registered(session, "gate1")
     assert not gate_registered(session, "gate2")   # wrong signer
+    gate1_block = register_gate_blocks(session, "gate1")[0]
+    assert gate_row(session, "gate1") == (gate1_block, None)   # today's op shape: no gateway_url
     assert receipt_counts(session, 0).get("auth_failed", 0) >= 1
 
     # ===================================================================== #
@@ -856,11 +883,19 @@ def test_lite_posts_attestation(haf_node, record_property):
     # a marked comment from an UNregistered account (gate2) -> not indexed (registry filter)
     wallet.api.import_key(gate2_post.private_key)
     post_comment("gate2", "p-unreg", marked_meta("alice"))
+    # gate1 re-registers with its gateway's URL after posting: only the URL changes, the
+    # comments above stay indexed (and are attested in phase 3)
+    GATE1_URL = "https://gate1.example/lite-gateway-api"
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate1", GATE1_URL)],
+                            future_iso(init_node), [gate_post.public_key]))
 
     init_node.wait_number_of_blocks(3)
     h2 = init_node.get_last_block_number()
     haf_node.wait_for_block_with_number(h2)
     drive_to_head(haf_node, h2)
+
+    assert gate_row(session, "gate1") == (gate1_block, GATE1_URL)
+    assert len(register_gate_blocks(session, "gate1")) == 2 and register_gate_blocks(session, "gate1")[1] > gate1_block
 
     # indexing: marked gate1 comments are indexed; the no-marker and unregistered-gate ones are not.
     for pl in ("p-happy", "p-jump", "p-hash", "p-double", "p-badsig"):
@@ -1373,9 +1408,11 @@ def test_lite_posts_attestation(haf_node, record_property):
         {"code": -32602, "message": 'Assert Exception:[{"did:lite:nobody": "account does not exist"}]'}
     assert intercept_error(session, "lite", "get_profile", {**alice, "x": 1})["message"] == \
         "Assert Exception:got an unexpected keyword argument 'x'"
-    # a gate is hivemind's profile flagged as a gateway; any other L1 account is hivemind's own
+    # a gate is hivemind's profile flagged as a gateway, with its gateway's URL; any other L1
+    # account is hivemind's own
     assert intercept(session, "lite", "get_profile", {"account": "gate1"}) == \
-        {**stock(session, "bridge_api_get_profile", {"account": "gate1"}), "lite": {"gateway": True, "pools": []}}
+        {**stock(session, "bridge_api_get_profile", {"account": "gate1"}),
+         "lite": {"gateway": True, "gateway_url": GATE1_URL, "pools": []}}
     assert intercept(session, "lite", "get_profile", {"account": "realuser"}) == \
         stock(session, "bridge_api_get_profile", {"account": "realuser"})
     assert intercept(session, "bridge", "get_profile", {"account": "gate1"}) is None
@@ -1462,7 +1499,8 @@ def test_lite_posts_attestation(haf_node, record_property):
     # against the comment as it was at their own block.
     # ===================================================================== #
     wallet.api.import_key(gate3_post.private_key)
-    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate3")],
+    GATE3_URL, GATE3_URL2 = "https://gate3.example", "http://gate3.example:8080/api"
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate3", GATE3_URL)],
                             future_iso(init_node), [gate3_post.public_key]))
     init_node.wait_number_of_blocks(1)                       # comment strictly after the registration block
     post_comment("gate3", "p-batch", marked_meta("alice"))   # same content as phase 2 -> same hash
@@ -1474,6 +1512,9 @@ def test_lite_posts_attestation(haf_node, record_property):
     post_comment("gate1", "p-batch-edit", marked_meta("alice"), body=BODY2)
     attest("alice", "gate1", "p-batch-edit", ch, alice_post.public_key, nonce="stale")  # rejected: v2 current
     post_comment("gate1", "p-batch-late", marked_meta("alice"))
+    # gate3 re-registers in the same range, after p-batch: the URL changes, nothing else
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate3", GATE3_URL2)],
+                            future_iso(init_node), [gate3_post.public_key]))
     init_node.wait_number_of_blocks(1)
     h6 = init_node.get_last_block_number()
     assert h6 - h5 >= 4, (h5, h6)
@@ -1509,7 +1550,11 @@ def test_lite_posts_attestation(haf_node, record_property):
         {"c": LP_SCHEMA, "b": h5}).scalar() or []
     assert "MASSIVE_PROCESSING" in stages_used, stages_used
     # ... and the outcome equals block-by-block processing: indexed + attested
-    assert gate_registered(session, "gate3")
+    gate3_blocks = register_gate_blocks(session, "gate3")
+    assert len(gate3_blocks) == 2 and h5 < gate3_blocks[0] < gate3_blocks[1] <= h6, (h5, gate3_blocks, h6)
+    # the row block-by-block processing gives (as gate1's in phases 1-2): the first
+    # registration's block, the latest URL
+    assert gate_row(session, "gate3") == (gate3_blocks[0], GATE3_URL2)
     assert bridge_indexed(session, "gate3", "p-batch")
     assert attested_did(session, "gate3", "p-batch") == "did:lite:alice"
     batch_edit = bridge_row(session, "gate1", "p-batch-edit")
@@ -1517,8 +1562,8 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert attested_row(session, "gate1", "p-batch-edit")["is_current"] is False
     assert bridge_row(session, "gate1", "p-batch-late")["retracted_block"] is None
     c = receipt_counts(session, h5)
-    # register_gate + both v1 attests; the stale attest + the early retract
-    assert c == {"applied": 3, "rejected": 2}, c
+    # both register_gates + both v1 attests; the stale attest + the early retract
+    assert c == {"applied": 4, "rejected": 2}, c
     errors = receipt_errors(session, h5)
     assert len(errors) == 2 and any("content_hash mismatch" in e for e in errors) \
         and any("retract_post: no disavowed" in e for e in errors), errors
@@ -1636,7 +1681,9 @@ def test_lite_posts_attestation(haf_node, record_property):
     for name, owner, post in (("carol", carol_owner, carol_post), ("dave", dave_owner, dave_post)):
         broadcast(LA, unsigned_tx(LA, [register_account_op(name, authority([owner.public_key]),
                                                            authority([post.public_key]))], exp))
-    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate4")], exp, [gate4_post.public_key]))
+    # not http(s): registered all the same, without a URL
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate4", "ftp://gate4.example")], exp,
+                            [gate4_post.public_key]))
     init_node.wait_number_of_blocks(1)
 
     post_comment("rlo", "rlo-post", json.dumps({"tags": TAGS}))
@@ -1660,13 +1707,19 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert lite_rep(session, "carol") is None and l1_rep(session, "gate4") is None
     assert lite_rep(session, "dave") is None
     assert counted_votes(session, "gate1", "p-rep-unatt") == counted_votes(session, "gate1", "p-rep-late") == 0
+    gate4_block = register_gate_blocks(session, "gate4")[0]
+    assert gate_row(session, "gate4") == (gate4_block, None)
     rhi_rep = l1_rep(session, "rhi")
     assert rhi_rep is not None and rhi_rep[0] > 0 and rhi_rep[1] is False
     assert l1_rep(session, "rlo") == (0, False)
 
+    # 512 bytes is the longest URL kept; one byte more is invalid and clears it again
+    gate4_url = "https://gate4.example/" + "a" * (512 - len("https://gate4.example/"))
     exp = future_iso(init_node)
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate4", gate4_url)], exp, [gate4_post.public_key]))
     attest("dave", "gate1", "p-rep-late", ch, dave_post.public_key)
     h8 = drive()
+    assert gate_row(session, "gate4") == (gate4_block, gate4_url)
     assert attested_row(session, "gate1", "p-rep-late")["is_current"] is True
     assert lite_rep(session, "dave") is None   # the earlier vote stays gate1's
 
@@ -1705,7 +1758,11 @@ def test_lite_posts_attestation(haf_node, record_property):
 
     # a gate delete undoes the post's counted votes (a deleted post takes no more votes)
     wallet.api.vote(voter, "gate1", "p-rep-late", 100)   # changed, attested now: counted (from 0)
+    broadcast(LP, signed_tx(session, sign, LP, [register_gate_op("gate4", gate4_url + "a")], future_iso(init_node),
+                            [gate4_post.public_key]))
     drive()
+    assert gate_row(session, "gate4") == (gate4_block, None)
+    assert len(register_gate_blocks(session, "gate4")) == 3
     dave_base = lite_rep_value(session, "dave")
     assert dave_base > 0
     wallet.api.vote("rhi", "gate1", "p-rep-del", -100)
@@ -1808,6 +1865,10 @@ def test_lite_posts_attestation(haf_node, record_property):
     assert profile_reputation("did:lite:carol") == carol_rep
     assert profile_reputation("did:lite:dave") == rep_log10(gray)
     assert profile_reputation("did:lite:bob") == 25
+    # a gate whose registration named no valid URL
+    assert intercept(session, "lite", "get_profile", {"account": "gate4"}) == \
+        {**stock(session, "bridge_api_get_profile", {"account": "gate4"}),
+         "lite": {"gateway": True, "gateway_url": None, "pools": []}}
 
     # created: dave's post leaves it in every scope although gate1 is not grayed, gate1's other
     # lite posts (alice's) stay; a short page is refilled from hivemind

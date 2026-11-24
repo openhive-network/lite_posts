@@ -660,9 +660,10 @@ $$;
 -- rewards totals, `active` the latest
 -- current attestation (the registration while there is none), metadata.profile naming the
 -- gates; an unregistered name (or any other DID) gets hivemind's "account does not exist"
--- error. Any other account is hivemind's own profile, plus `lite: {gateway: true, pools: []}`
--- for a registered gate (lite_posts keeps no pools: the list stays empty until something
--- does).
+-- error. Any other account is hivemind's own profile, plus `lite: {gateway: true,
+-- gateway_url, pools: []}` for a registered gate: gateway_url the URL its latest register_gate
+-- named (null when none was valid); lite_posts keeps no pools, so the list stays empty until
+-- something does.
 CREATE OR REPLACE FUNCTION lite_posts.get_profile(_params JSONB)
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -672,6 +673,7 @@ DECLARE
   __did     TEXT;
   __lp      lite_posts.lite_profiles%ROWTYPE;
   __profile JSONB;
+  __gate    lite_posts.bridge_gates%ROWTYPE;
 BEGIN
   IF jsonb_typeof(_params) = 'object' AND NOT _params ? 'used_call_keyword' AND _params->>'account' LIKE 'did:%' THEN
     __did := _params->>'account';
@@ -699,8 +701,10 @@ BEGIN
   END IF;
 
   __profile := hivemind_endpoints.bridge_api_get_profile(lite_posts.translate_params(_params));
-  IF EXISTS (SELECT 1 FROM lite_posts.bridge_gates g WHERE g.account_name = __profile->>'name') THEN
-    __profile := __profile || jsonb_build_object('lite', jsonb_build_object('gateway', True, 'pools', '[]'::JSONB));
+  SELECT * INTO __gate FROM lite_posts.bridge_gates g WHERE g.account_name = __profile->>'name';
+  IF FOUND THEN
+    __profile := __profile || jsonb_build_object('lite', jsonb_build_object(
+      'gateway', True, 'gateway_url', __gate.gateway_url, 'pools', '[]'::JSONB));
   END IF;
   RETURN __profile;
 END
