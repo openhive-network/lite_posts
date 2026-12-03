@@ -26,10 +26,13 @@
 -- `lite_posts` (the generic driver requires them equal).
 --
 -- Operations:
---   register_gate { account }                         -- an L1 account self-declares as a
+--   register_gate { account, gateway_url? }           -- an L1 account self-declares as a
 --       gate so its disavowed comments get indexed. Authorized by (did:hive:account,
 --       posting): the gate's own L1 posting key must sign the L2 tx. Scan/throughput
---       optimization only -- NOT a security primitive (see the design doc).
+--       optimization only -- NOT a security primitive (see the design doc). gateway_url
+--       names the public base URL of the gateway holding the gate's key (stored NULL
+--       when absent or invalid, see valid_gateway_url); re-registering a gate replaces
+--       it and changes nothing else.
 --   attest_post { author, l1_author, permlink, content_hash, content_alg }
 --       -- the lite account `author` claims authorship of the CURRENT version of the gate's
 --       bridged comment at (l1_author, permlink). Authorized by (did:lite:author, posting).
@@ -143,6 +146,7 @@ BEGIN
   CREATE TABLE IF NOT EXISTS bridge_gates (
     account_name     TEXT NOT NULL,
     registered_block INT  NOT NULL,
+    gateway_url      TEXT,   -- the latest register_gate's valid gateway_url
     CONSTRAINT pk_bridge_gates PRIMARY KEY (account_name)
   );
   PERFORM hive.app_register_table(__schema, 'bridge_gates', __schema);
@@ -220,6 +224,27 @@ BEGIN
   WHERE name = __schema AND stages IS NULL;
   IF FOUND THEN
     RAISE NOTICE 'Context % had no synchronization stages; set to %.', __schema, sync_stages();
+  END IF;
+END
+$$;
+
+-- Upgrade path for a context created before bridge_gates had gateway_url (a no-op on a fresh
+-- install, which creates the column). bridge_gates is registered with HAF: its event trigger
+-- rebuilds the shadow table on this ALTER and refuses it while the shadow table holds rows of
+-- blocks that were reversible when the context last ran, so run the install with block
+-- processing stopped (see README).
+-- Only altered when the column is missing, so a reinstall never touches the table.
+DO $$
+DECLARE
+  __schema VARCHAR;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = __schema AND table_name = 'bridge_gates' AND column_name = 'gateway_url'
+  ) THEN
+    ALTER TABLE bridge_gates ADD COLUMN gateway_url TEXT;
+    RAISE NOTICE 'Added %.bridge_gates.gateway_url (NULL until each gate re-registers).', __schema;
   END IF;
 END
 $$;
@@ -760,6 +785,20 @@ BEGIN
 END
 $$;
 
+-- The gateway URL register_gate stores for its args.gateway_url: the value when it is a JSON
+-- string holding an absolute http:// or https:// URL (scheme case-insensitive, a non-empty
+-- authority, no ASCII whitespace or control characters) of at most 512 bytes, else NULL.
+CREATE OR REPLACE FUNCTION valid_gateway_url(_value JSONB)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT _value #>> '{}'
+  WHERE jsonb_typeof(_value) = 'string'
+    AND octet_length(_value #>> '{}') <= 512
+    AND (_value #>> '{}') ~* '^https?://[^\x01-\x20\x7f/?#]+([/?#][^\x01-\x20\x7f]*)?$'
+$$;
+
 -- Apply one already-authorized operation.
 CREATE OR REPLACE FUNCTION l2_apply(_op JSONB, _block_num INT)
 RETURNS VOID
@@ -772,12 +811,17 @@ DECLARE
   __attest_hash BYTEA;
   __version     BYTEA;
   __range_end   INT;
+  __gateway_url TEXT;
 BEGIN
   IF _op->>'method' = 'register_gate' THEN
-    INSERT INTO bridge_gates(account_name, registered_block)
-      VALUES (_op->'args'->>'account', _block_num)
-    ON CONFLICT (account_name) DO NOTHING;   -- re-registration is a harmless no-op
-    IF FOUND THEN
+    __gateway_url := valid_gateway_url(_op->'args'->'gateway_url');
+    -- A re-registration replaces only the URL: registered_block decides which comments are
+    -- indexed, so it stays the first registration's, and the index pass below is not re-run.
+    UPDATE bridge_gates SET gateway_url = __gateway_url
+      WHERE account_name = _op->'args'->>'account';
+    IF NOT FOUND THEN
+      INSERT INTO bridge_gates(account_name, registered_block, gateway_url)
+        VALUES (_op->'args'->>'account', _block_num, __gateway_url);
       -- The range's index pass already ran (before this op) and could not see this gate.
       -- Index its marked comments from the blocks AFTER this one up to the end of the
       -- range in flight, so an attest_post later in the same range finds them -- exactly

@@ -112,6 +112,22 @@ step_install() {
     scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-stages.log" 2>&1 || {
         cat "$out/install-stages.log"; echo "install over a context without stages failed"; return 1; }
     check_stages "reinstall over a context without stages" || return 1
+    # A deployment from before bridge_gates.gateway_url, with a gate registered: the next
+    # install adds the column (through HAF's registered-table event trigger) and the gate
+    # reads NULL. The context has never run, so its shadow table is empty.
+    psql "$db_url" -v ON_ERROR_STOP=on -qc "ALTER TABLE lite_posts.bridge_gates DROP COLUMN gateway_url" || return 1
+    psql "$db_url" -v ON_ERROR_STOP=on -qc \
+        "INSERT INTO lite_posts.bridge_gates(account_name, registered_block) VALUES ('old-gate', 1)" || return 1
+    scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-gateway-url.log" 2>&1 || {
+        cat "$out/install-gateway-url.log"; echo "install over bridge_gates without gateway_url failed"; return 1; }
+    [ "$(psql "$db_url" -v ON_ERROR_STOP=on -tAc "SELECT gateway_url IS NULL FROM lite_posts.bridge_gates
+                                                  WHERE account_name = 'old-gate'")" = t ] || {
+        echo "the reinstall did not add bridge_gates.gateway_url (NULL for the existing gate)"; return 1; }
+    [ "$(psql "$db_url" -v ON_ERROR_STOP=on -tAc "SELECT 'gateway_url' = ANY(origin_table_columns)
+                                                  FROM hafd.registered_tables WHERE origin_table_schema = 'lite_posts'
+                                                    AND origin_table_name = 'bridge_gates'")" = t ] || {
+        echo "HAF's registration of bridge_gates does not list gateway_url"; return 1; }
+    psql "$db_url" -v ON_ERROR_STOP=on -qc "DELETE FROM lite_posts.bridge_gates WHERE account_name = 'old-gate'" || return 1
     # --hivemind-role naming a role this HAF does not have: a warning, not a failure.
     scripts/install_app.sh "--postgres-url=$db_url" --hivemind-role=lite_posts_no_such_role \
         > "$out/install-no-role.log" 2>&1 || {
