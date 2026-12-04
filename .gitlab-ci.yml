@@ -75,6 +75,7 @@ default:
     when: always
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 lint_bash_scripts:
   extends: .lint_job
@@ -161,6 +162,7 @@ test_e2e:
     - lite_posts_e2e_report.xml
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
 
 # Same test, installed with --app-id overrides: proves a deployment can run in its own
 # on-chain namespace (test custom_json ids) without any release-side filtering.
@@ -201,3 +203,4 @@ build_images:
     $CI_PROJECT_DIR/scripts/build_images.sh --push
   tags:
   - public-runner-docker
+  - $RUNNER_TRUST
