@@ -175,9 +175,18 @@ test_e2e_test_namespace:
 # openapi/lite-api.json at /openapi.json, for haf_api_node's Swagger UI):
 # <registry>/<project>/openapi-spec:<short sha>; each plus :latest on the default branch and
 # the tag name on protected tags.
+#
+# Not on aidev/integration (any pipeline source): AIDEV publishes both :<short sha> images
+# there on promote (.aidev/project.yaml publish:), labelled dev.aidev.publish.inputs so the
+# next promote can reuse them; a CI push of the same tags would overwrite that manifest.
+# Whether CI's image jobs go away entirely is a later decision.
 build_images:
   extends: .docker_image_builder_job_template
   stage: build
+  rules:
+  - if: $CI_COMMIT_BRANCH == "aidev/integration"
+    when: never
+  - when: on_success
   before_script:
   - !reference [.docker_image_builder_job_template, before_script]
   - |
