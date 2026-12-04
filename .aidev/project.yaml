@@ -80,5 +80,45 @@ verification:
     args: [".aidev/run-checks.sh", "coverage", "static", "install"]
     artifacts: ["test-results/coverage/"]
 
+# Images AIDEV publishes on every promote to aidev/integration (aidev #14188), in the
+# repositories scripts/build_images.sh pushes from CI: <repository>:<short sha>, the
+# tag `aidev stack rebuild` resolves. CI's image jobs stay until a promote has
+# published through this path; CI keeps `latest` and protected-tag tags, and there is
+# no stable channel (no release branch). `inputs` are the Dockerfiles' COPY sources:
+# a promote touching none of them re-tags the previous digest instead of building
+# (#20699). A per-commit build arg would rebuild every commit, so the lite-posts
+# commit (LITE_POSTS_VERSION, lite.get_info's version, and the revision label) is
+# stamped onto the image instead (#20731); a reused image is stamped with the new
+# commit, which is truthful because its content is what that commit would build.
+# BUILD_TIME, GIT_LAST_LOG_MESSAGE, GIT_LAST_COMMITTER and GIT_LAST_COMMIT_DATE
+# feed only informational labels and have no non-per-commit source, so they are
+# left unset here; openapi-spec's revision label is the commit it was last built at.
+publish:
+  images:
+    - name: lite-posts
+      repository: registry.gitlab.syncad.com/hive/lite_posts/lite-posts
+      dockerfile: Dockerfile
+      context: .
+      target: full
+      args:
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - scripts/install_app.sh
+        - scripts/process_blocks.sh
+        - db
+        - docker/scripts/docker-entrypoint.sh
+      stamp_env:
+        LITE_POSTS_VERSION: ${AIDEV_COMMIT_SHA}
+    - name: openapi-spec
+      repository: registry.gitlab.syncad.com/hive/lite_posts/openapi-spec
+      dockerfile: openapi/Dockerfile
+      context: openapi
+      inputs:
+        - openapi/nginx.conf
+        - openapi/lite-api.json
+  channels:
+    integration: integration
+  credentials: hive-registry
+
 # Capability grants for target-side code. Empty until this project needs one.
 capabilities: []
