@@ -15,10 +15,12 @@ variables:
   # HAF tags images by the last commit touching HAF sources (tests excluded), so this is
   # develop's last source commit, not necessarily its head. HAF_COMMIT selects the HAF
   # checkout cloned for the test-tools harness (tests/integration/haf-local-tools).
-  # The v-l2-… tag survives hive/haf's registry cleanup (sha-named tags are deleted after
-  # 7 days; this wraps the manifest testnet:c7f79db4 named: HAF develop c7f79db4,
-  # hive develop 03e81875 with the p2p hardening and peer expansion on by default).
-  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:v-l2-c7f79db4"
+  # Pinned through an aidev kept pin (pin-<tag>@sha256:…, made by `aidev image pin`), which
+  # hive/haf's registry cleanup keeps: commit tags are re-pushed by pipeline re-runs and
+  # deleted after 7 days. See aidev docs/operations/upstream-image-pins.md. The digest is
+  # the manifest testnet:c7f79db4 named: HAF develop c7f79db4, hive develop 03e81875 with
+  # the p2p hardening and peer expansion on by default.
+  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:pin-v-l2-c7f79db4@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459"
   HAF_COMMIT: "develop"
   # lite_posts is a CONSUMER of the l2_framework, the lite_account app AND reputation_tracker:
   # all three are installed first (schemas `l2`, `lite_account` and `reptracker_app`). Clone
@@ -175,9 +177,18 @@ test_e2e_test_namespace:
 # openapi/lite-api.json at /openapi.json, for haf_api_node's Swagger UI):
 # <registry>/<project>/openapi-spec:<short sha>; each plus :latest on the default branch and
 # the tag name on protected tags.
+#
+# Not on aidev/integration (any pipeline source): AIDEV publishes both :<short sha> images
+# there on promote (.aidev/project.yaml publish:), labelled dev.aidev.publish.inputs so the
+# next promote can reuse them; a CI push of the same tags would overwrite that manifest.
+# Whether CI's image jobs go away entirely is a later decision.
 build_images:
   extends: .docker_image_builder_job_template
   stage: build
+  rules:
+  - if: $CI_COMMIT_BRANCH == "aidev/integration"
+    when: never
+  - when: on_success
   before_script:
   - !reference [.docker_image_builder_job_template, before_script]
   - |
