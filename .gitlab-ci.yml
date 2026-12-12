@@ -79,7 +79,7 @@ default:
 
 lint_bash_scripts:
   extends: .lint_job
-  image: koalaman/shellcheck-alpine:latest
+  image: koalaman/shellcheck-alpine:v0.12.0
   script:
   - find . -name .git -type d -prune -o -type f -name
     \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
