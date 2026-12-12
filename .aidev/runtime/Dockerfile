@@ -8,8 +8,8 @@
 # On top of the base, what scripts/run_e2e_test.sh installs into the container at run
 # time (the suites run with --network none, so it has to be here): git, shellcheck,
 # sqlfluff (CI's lint_sql_scripts, at a release that runs on the image's Python 3.14), rfc8785 + psycopg (tests/jcs), openapi-spec-validator (scripts/check_openapi.py), pipx + poetry and the
-# HAF test-tools harness (haf_src/tests/integration/haf-local-tools) of the HAF commit
-# the base image was built from, installed as the image's `hived` user (uid 1000, the
+# HAF test-tools harness (haf_src/tests/integration/haf-local-tools) of HAF develop at
+# HAF_COMMIT, as CI's test_e2e clones it (HAF_COMMIT: develop), installed as the image's `hived` user (uid 1000, the
 # uid AIDEV runs the container as) — and the l2_framework, lite_account and reputation_tracker checkouts the e2e installs first
 # (CI's L2_FRAMEWORK_*, LITE_ACCOUNT_* and REPUTATION_TRACKER_* clones), pinned here by commit.
 #
@@ -17,12 +17,15 @@
 # p2p hardening and peer expansion on by default, the L2 digest/pubkey C functions). The digest
 # is held by the aidev kept pin testnet:pin-v-l2-c7f79db4 (made by `aidev image pin`), which
 # hive/haf's registry cleanup keeps and CI's HAF_TESTNET_IMAGE references; see aidev
-# docs/operations/upstream-image-pins.md. Re-pin HAF's two ARGs together; L2_FRAMEWORK_COMMIT and LITE_ACCOUNT_COMMIT follow
+# docs/operations/upstream-image-pins.md. HAF_COMMIT pins only the harness and follows HAF
+# develop, not the base image's commit, as CI pairs develop's harness with this image: the
+# test module uses what develop's haf-local-tools lock installs (since haf#568 the wax
+# test-tools on hiveio-api, without hiveio-schemas). L2_FRAMEWORK_COMMIT and LITE_ACCOUNT_COMMIT follow
 # hive/l2_framework and hive/lite_account master, REPUTATION_TRACKER_COMMIT hive/reputation_tracker
 # develop (the formula lite reputation ports). Build with .aidev/runtime/build.sh.
 FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459
 
-ARG HAF_COMMIT=c7f79db49d7aca2337ad65d55211310fb5bc7a5d
+ARG HAF_COMMIT=b6540cd90b89017017ed3de711e8a9c8f928f4b8
 ARG L2_FRAMEWORK_COMMIT=c3c16f6068a2f6fc5c12fed894b65bc036fa6473
 ARG LITE_ACCOUNT_COMMIT=65826681142cb658bb6ba899175c616b2599590f
 ARG REPUTATION_TRACKER_COMMIT=1ec5907eab1c31963c2312ffc2dca2acb0c799e4

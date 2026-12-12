@@ -73,7 +73,7 @@ docker exec "$CONTAINER" bash -lc '
   # PEP 668: Debian-managed Python in the HAF image; throwaway container. The image points
   # pip at an internal cache whose name resolves flakily (IPv6-only record), so retry and
   # finally fall back to the public index.
-  pip_install() { python3.14 -m pip install -q --break-system-packages pipx; }
+  pip_install() { python3.14 -m pip install -q --break-system-packages pipx==1.19.2; }
   pip_install || { sleep 5; pip_install; } || { sleep 10; pip_install; } || {
     echo "pip via ${PIP_INDEX_URL:-default index} failed; falling back to public PyPI"
     unset PIP_INDEX_URL PIP_TRUSTED_HOST

@@ -102,8 +102,7 @@ from typing import Any
 
 import pytest
 import test_tools as tt
-from schemas.operations.custom_json_operation import CustomJsonOperation
-from schemas.operations.delete_comment_operation import DeleteCommentOperation
+from hiveio_api.operations import CustomJsonOperation, DeleteCommentOperation
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import text
 
